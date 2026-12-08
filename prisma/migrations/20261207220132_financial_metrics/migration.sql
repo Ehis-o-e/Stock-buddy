@@ -1,0 +1,5 @@
+-- RenameIndex
+ALTER INDEX "FinancialMetric_companyId_metricCode_fiscalYear_periodType_peri" RENAME TO "FinancialMetric_companyId_metricCode_fiscalYear_periodType__idx";
+
+-- RenameIndex
+ALTER INDEX "FinancialMetric_companyId_statementType_statementBasis_periodEn" RENAME TO "FinancialMetric_companyId_statementType_statementBasis_peri_idx";

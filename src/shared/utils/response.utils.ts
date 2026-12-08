@@ -1,10 +1,11 @@
 import { Response } from 'express';
 import { ApiResponse } from '../types';
+import { MESSAGES } from '@app-core/messages';
 
 export const sendSuccess = <T>(
     res: Response,
     data: T,
-    message: string = 'Success',
+    message: string = MESSAGES.COMMON.SUCCESS,
     statusCode: number = 200
 ): Response => {
     const response: ApiResponse<T> = {
@@ -20,7 +21,7 @@ export const sendError = (
     message: string,
     code: string = 'ERROR',
     statusCode: number = 500,
-    details?: any
+    details?: unknown
 ): Response => {
     const response: ApiResponse = {
         success: false,

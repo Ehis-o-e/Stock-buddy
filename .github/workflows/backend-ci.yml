@@ -1,0 +1,45 @@
+name: Backend CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: template
+          POSTGRES_PASSWORD: template
+          POSTGRES_DB: template_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U template -d template_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://template:template@localhost:5432/template_test
+      JWT_ACCESS_SECRET: ci-only-access-secret-placeholder-123456
+      JWT_REFRESH_SECRET: ci-only-refresh-secret-placeholder-123456
+      APP_ORIGIN: http://localhost:5173
+      RUN_DB_TESTS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm prepare:core
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm exec prisma validate
+      - run: pnpm db:migrate
+      - run: pnpm test
+      - run: pnpm build

@@ -1,4 +1,2 @@
-
-allowBuilds:
-  "@prisma/engines": true
-  prisma: true
+packages:
+  - 'core/*'

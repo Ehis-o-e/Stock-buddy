@@ -15,21 +15,15 @@ RUN corepack enable
 # Copy package files first for dependency caching
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 
-# Copy Prisma files before installation
-# because postinstall runs prisma generate
-COPY prisma ./prisma
+COPY core ./core
 
-# Uncomment if your project uses prisma.config.ts
-# COPY prisma.config.ts ./
-
-# Install dependencies and generate Prisma Client
 RUN pnpm install --frozen-lockfile
 
 # Copy the rest of the application
 COPY . .
 
 # Compile TypeScript
-RUN pnpm build
+RUN pnpm prepare:core && pnpm build
 
 # Set production environment
 ENV NODE_ENV=production

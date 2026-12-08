@@ -1,86 +1,46 @@
-import app from './app';
-import dotenv from 'dotenv';
-import prisma from './config/database';
-import type { Server } from 'node:http';
+import 'dotenv/config';
+import { appLogger } from '@app-core/logger';
+import { createApp } from './app';
+import { checkDatabase, disconnectDatabase } from './config/database';
 
-dotenv.config();
-
-const PORT = Number(process.env.PORT || 5050);
-
-let server: Server | undefined;
-let isShuttingDown = false;
-
-// Initialize database connection
-async function startServer() {
+// Check database availability before reporting that the HTTP server is listening.
+async function start() {
+    const port = Number(process.env.PORT ?? 5050);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('PORT must be an integer between 1 and 65535');
+    }
+    if (!process.env.DATABASE_URL) {
+        throw new Error('DATABASE_URL is required');
+    }
+    const app = createApp();
     try {
-        // Test database connection
-        await prisma.$connect();
-        console.log('✅ Database connected successfully');
+        await checkDatabase();
+        appLogger.info('Database connected', 'DATABASE');
+    } catch {
+        appLogger.error('Database unavailable at startup', 'DATABASE');
+    }
+    const server = app.listen(port, '0.0.0.0', () => appLogger.info({ port }, 'SERVER'));
+    server.once('error', () => {
+        appLogger.error('HTTP server failed', 'SERVER');
+        void disconnectDatabase().finally(() => process.exit(1));
+    });
 
-        // Start server
-        server =app.listen(PORT, '0.0.0.0', () => {
-            console.log(` Server running on port ${PORT}`);
-            console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
-            console.log(` URL: http://localhost:${PORT}`);
+    const shutdown = () => {
+        const deadline = setTimeout(() => process.exit(1), 10_000);
+        deadline.unref();
+        server.close((error) => {
+            void disconnectDatabase().then(
+                () => { clearTimeout(deadline); process.exitCode = error ? 1 : 0; },
+                () => process.exit(1)
+            );
         });
-    } catch (error) {
-        console.error(' Failed to connect to database:', error);
-        process.exit(1);
-    }
+    };
+
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
 }
 
-// Graceful shutdown
-
-async function shutdown(signal: string) {
-     if (isShuttingDown) return;
-
-    isShuttingDown = true;
-
-    console.log(`${signal} received. Starting graceful shutdown...`);
-
-    // Prevent indefinite shutdown
-    const timeout = setTimeout(() => {
-        console.error('Shutdown timeout exceeded');
-        process.exit(1);
-    }, 15000);
-
-     try {
-        // Stop accepting new connections and wait
-        // for active HTTP requests to finish
-        const httpServer = server;
-
-        if (httpServer) {
-            await new Promise<void>((resolve, reject) => {
-                httpServer.close((error) => {
-                    if (error) {
-                        reject(error);
-                        return;
-                    }
-
-                    resolve();
-                });
-            });
-        }
-
-        // Disconnect after requests finish
-        await prisma.$disconnect();
-
-        clearTimeout(timeout);
-
-        console.log('Graceful shutdown complete');
-        process.exit(0);
-    } catch (error) {
-        console.error('Shutdown failed:', error);
-        process.exit(1);
-    }
-}
-
-process.on('SIGINT', () => {
-    void shutdown('SIGINT');
-})
-
-process.on('SIGTERM', () => {
-    void shutdown('SIGTERM');
+void start().catch((error: unknown) => {
+    appLogger.error({ error: error instanceof Error ? error.name : 'UnknownError' }, 'SERVER');
+    process.exitCode = 1;
 });
-
-void startServer();

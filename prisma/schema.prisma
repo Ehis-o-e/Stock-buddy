@@ -1,13 +1,256 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
-// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
-
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
   provider = "postgresql"
+}
+
+model User {
+  id           String        @id @default(uuid())
+  email        String        @unique
+  passwordHash String
+  active       Boolean       @default(true)
+  sessions     AuthSession[]
+}
+
+model AuthSession {
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshHash String
+  expiresAt   DateTime
+  revokedAt   DateTime?
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+enum CompanyListingStatus {
+  UNKNOWN
+  ACTIVE
+  SUSPENDED
+  DELISTED
+}
+
+enum CompanyAliasSource {
+  PROVIDER
+  GENERATED
+}
+
+enum CompanyAliasVerification {
+  VERIFIED
+  UNVERIFIED
+}
+
+model Company {
+  id               String               @id @default(uuid()) @db.Uuid
+  name             String
+  normalizedName   String
+  ticker           String
+  exchange         String
+  sectorId         String               @db.Uuid
+  sector           Sector               @relation(fields: [sectorId], references: [id])
+  description      String?
+  listingStatus    CompanyListingStatus @default(UNKNOWN)
+  source           String?
+  sourceUrl        String?
+  lastSyncedAt     DateTime
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  aliases          CompanyAlias[]
+  sourceDocuments  SourceDocument[]
+  financialMetrics FinancialMetric[]
+
+  @@unique([exchange, ticker])
+  @@index([sectorId])
+  @@index([normalizedName])
+  @@index([normalizedName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Company_normalizedName_trgm")
+}
+
+model Sector {
+  id             String    @id @default(uuid()) @db.Uuid
+  name           String
+  normalizedName String    @unique
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  companies      Company[]
+}
+
+model CompanyAlias {
+  id                 String                   @id @default(uuid()) @db.Uuid
+  companyId          String                   @db.Uuid
+  company            Company                  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  alias              String
+  normalizedAlias    String
+  sourceType         CompanyAliasSource
+  verificationStatus CompanyAliasVerification
+  createdAt          DateTime                 @default(now())
+
+  @@unique([companyId, normalizedAlias])
+  @@index([normalizedAlias])
+  @@index([normalizedAlias(ops: raw("gin_trgm_ops"))], type: Gin, map: "CompanyAlias_normalizedAlias_trgm")
+}
+
+enum SourceIngestionStatus {
+  DISCOVERED
+  EXTRACTED
+}
+
+enum SourceExtractionOrigin {
+  INDEPENDENT_PDF_EXTRACTION
+  TICKERNG_PROVIDED_EVIDENCE
+}
+
+enum SourceVerificationStatus {
+  UNVERIFIED
+  VERIFIED
+}
+
+enum FinancialMetricCode {
+  REVENUE
+  NET_INCOME
+  TOTAL_ASSETS
+  TOTAL_LIABILITIES
+  OPERATING_CASH_FLOW
+}
+
+enum FinancialPeriodType {
+  UNKNOWN
+  FY
+  H1
+  Q1
+  Q2
+  Q3
+  Q4
+}
+
+enum FinancialStatementType {
+  INCOME
+  BALANCE
+  CASHFLOW
+}
+
+enum FinancialStatementBasis {
+  CONSOLIDATED
+  STANDALONE
+}
+
+enum FinancialPeriodBasis {
+  UNKNOWN
+  STANDALONE
+  YEAR_TO_DATE
+}
+
+enum FinancialFlowType {
+  FLOW
+  STOCK
+}
+
+enum FinancialVerificationStatus {
+  UNVERIFIED
+  VERIFIED
+}
+
+enum FinancialExtractionOrigin {
+  PROVIDER_SUPPLIED
+  INDEPENDENT_PDF_EXTRACTION
+}
+
+enum FinancialProviderCheckStatus {
+  UNVERIFIED
+  OK
+  FAIL
+}
+
+enum FinancialConsistencyStatus {
+  NOT_CHECKED
+  PASSED
+  DISCREPANCY
+}
+
+model SourceDocument {
+  id               String                @id @default(uuid()) @db.Uuid
+  companyId        String                @db.Uuid
+  company          Company               @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  provider         String
+  externalId       String?
+  title            String
+  documentType     String
+  sourceUrl        String
+  publisher        String
+  publishedAt      DateTime?
+  reportingPeriod  String?
+  revision         String?
+  checksum         String?
+  metadataKey      String
+  versionKey       String                @unique
+  ingestionStatus  SourceIngestionStatus @default(DISCOVERED)
+  discoveredAt     DateTime              @default(now())
+  retrievedAt      DateTime?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+  passages         SourcePassage[]
+  financialMetrics FinancialMetric[]
+
+  @@index([companyId, createdAt, id])
+}
+
+model SourcePassage {
+  id                 String                   @id @default(uuid()) @db.Uuid
+  sourceDocumentId   String                   @db.Uuid
+  sourceDocument     SourceDocument           @relation(fields: [sourceDocumentId], references: [id], onDelete: Restrict)
+  content            String
+  pageNumber         Int?
+  section            String?
+  extractionOrigin   SourceExtractionOrigin
+  verificationStatus SourceVerificationStatus @default(UNVERIFIED)
+  dedupKey           String
+  extractedAt        DateTime                 @default(now())
+  createdAt          DateTime                 @default(now())
+
+  @@unique([sourceDocumentId, dedupKey])
+}
+
+model FinancialMetric {
+  id                  String                       @id @default(uuid()) @db.Uuid
+  companyId           String                       @db.Uuid
+  company             Company                      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  sourceDocumentId    String?                      @db.Uuid
+  sourceDocument      SourceDocument?              @relation(fields: [sourceDocumentId], references: [id], onDelete: Restrict)
+  metricCode          FinancialMetricCode
+  value               Decimal                      @db.Decimal(65, 20)
+  reportedValue       Decimal                      @db.Decimal(65, 20)
+  currency            String                       @db.VarChar(3)
+  reportedUnit        String
+  fiscalYear          Int?
+  periodType          FinancialPeriodType
+  periodLabel         String
+  periodStart         DateTime?
+  periodEnd           DateTime?
+  statementType       FinancialStatementType
+  statementBasis      FinancialStatementBasis
+  periodBasis         FinancialPeriodBasis
+  flowType            FinancialFlowType
+  cumulative          Boolean?
+  verificationStatus  FinancialVerificationStatus  @default(UNVERIFIED)
+  extractionOrigin    FinancialExtractionOrigin
+  providerCheckStatus FinancialProviderCheckStatus @default(UNVERIFIED)
+  consistencyStatus   FinancialConsistencyStatus   @default(NOT_CHECKED)
+  consistencyNote     String?
+  sourcePageNumber    Int?
+  sourceRow           String?
+  providerSourceUrl   String?
+  reportedAt          DateTime?
+  ingestionKey        String                       @unique
+  restatesId          String?                      @db.Uuid
+  restates            FinancialMetric?             @relation("FinancialMetricRestatements", fields: [restatesId], references: [id], onDelete: SetNull)
+  restatedBy          FinancialMetric[]            @relation("FinancialMetricRestatements")
+  createdAt           DateTime                     @default(now())
+  updatedAt           DateTime                     @updatedAt
+
+  @@index([companyId, metricCode, fiscalYear, periodType, periodEnd])
+  @@index([companyId, statementType, statementBasis, periodEnd])
+  @@index([companyId, sourceDocumentId])
+  @@index([restatesId])
 }
