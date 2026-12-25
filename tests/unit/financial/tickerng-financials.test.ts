@@ -38,4 +38,23 @@ describe('TickerNG financials adapter', () => {
             redirect: 'error'
         });
     });
+
+    it('cancels an oversized financial response while reading its body', async () => {
+        const cancel = vi.fn();
+        const chunk = new Uint8Array(8 * 1024 * 1024);
+        const response = new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(chunk);
+                controller.enqueue(chunk);
+                controller.enqueue(new Uint8Array(1));
+            },
+            cancel
+        }));
+        const fetchApi = vi.fn<typeof fetch>().mockResolvedValue(response);
+        const lookup = createTickerngFinancialsLookup('test-only-key', true, fetchApi);
+
+        await expect(lookup('DANGCEM', { statement: 'all', scope: 'group', includeUnverified: true }))
+            .rejects.toMatchObject({ errorCode: 'FINANCIAL_PROVIDER_INVALID_RESPONSE' });
+        expect(cancel).toHaveBeenCalledTimes(1);
+    });
 });

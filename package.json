@@ -14,6 +14,7 @@
     "build": "tsc",
     "test": "vitest run",
     "db:migrate": "prisma migrate deploy",
+    "financials:review-annual-income": "ts-node scripts/review-annual-income.ts",
     "dev:migrate": "prisma migrate dev",
     "dev:migrate:create": "ts-node scripts/create-migration.ts",
     "dev:migrate:deploy": "prisma migrate deploy",

@@ -33,7 +33,8 @@ export function createTickerngTransport(
         }
     }
 
-    async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
+    /** Read JSON with the caller's decoded byte limit when supplied. */
+    async function readBody(response: Response, signal: AbortSignal, maxBytes?: number): Promise<unknown> {
         if (response.status === 429) {
             return fail('TickerNG lookup is rate limited', 'RATE_LIMITED');
         }
@@ -41,7 +42,7 @@ export function createTickerngTransport(
             return fail('TickerNG lookup is unavailable', 'UNAVAILABLE');
         }
         try {
-            return await response.json();
+            return maxBytes === undefined ? await response.json() : await readBoundedJson(response, maxBytes);
         } catch {
             if (signal.aborted) {
                 return fail('TickerNG lookup timed out', 'TIMEOUT');
@@ -50,6 +51,29 @@ export function createTickerngTransport(
         }
     }
     return { request, readBody };
+}
+
+/** Stop accumulating decoded bytes before an oversized response can reach JSON.parse. */
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+    const reader = response.body?.getReader();
+    if (!reader) throw new SyntaxError('Missing response body');
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const chunks: string[] = [];
+    let total = 0;
+    try {
+        let chunk = await reader.read();
+        while (!chunk.done) {
+            total += chunk.value.byteLength;
+            if (total > maxBytes) throw new RangeError('Response exceeds the byte limit');
+            chunks.push(decoder.decode(chunk.value, { stream: true }));
+            chunk = await reader.read();
+        }
+        chunks.push(decoder.decode());
+        return JSON.parse(chunks.join(''));
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+    }
 }
 
 // Read issuer metadata from TickerNG's documented company endpoints.

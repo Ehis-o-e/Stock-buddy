@@ -59,13 +59,31 @@ model Company {
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
   aliases          CompanyAlias[]
-  sourceDocuments  SourceDocument[]
-  financialMetrics FinancialMetric[]
+  sourceDocuments   SourceDocument[]
+  financialMetrics  FinancialMetric[]
+  analysisSnapshots AnalysisSnapshot[]
 
   @@unique([exchange, ticker])
   @@index([sectorId])
   @@index([normalizedName])
   @@index([normalizedName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Company_normalizedName_trgm")
+}
+
+/// A completed evaluation with the operands and provenance frozen at calculation time.
+model AnalysisSnapshot {
+  id               String                  @id @default(uuid()) @db.Uuid
+  companyId        String                  @db.Uuid
+  company          Company                 @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  analysisType     String
+  fingerprint      String                  @unique @db.Char(64)
+  inputFingerprint String                 @db.Char(64)
+  engineVersion    String
+  reportingBasis   FinancialStatementBasis
+  inputReferences  Json
+  result           Json
+  createdAt        DateTime                @default(now())
+
+  @@index([companyId])
 }
 
 model Sector {
@@ -113,6 +131,102 @@ enum FinancialMetricCode {
   TOTAL_ASSETS
   TOTAL_LIABILITIES
   OPERATING_CASH_FLOW
+  COST_OF_SALES
+  GROSS_PROFIT
+  OPERATING_PROFIT
+  EBIT
+  EBITDA
+  DEPRECIATION
+  AMORTISATION
+  FINANCE_COSTS
+  INTEREST_EXPENSE
+  FINANCE_INCOME
+  PROFIT_BEFORE_TAX
+  INCOME_TAX_EXPENSE
+  PROFIT_ATTRIBUTABLE_TO_OWNERS
+  PROFIT_ATTRIBUTABLE_TO_ORDINARY
+  BASIC_EPS
+  DILUTED_EPS
+  CURRENT_ASSETS
+  NONCURRENT_ASSETS
+  CASH_AND_EQUIVALENTS
+  RESTRICTED_CASH
+  TRADE_RECEIVABLES
+  INVENTORIES
+  OTHER_OPERATING_CURRENT_ASSETS
+  CURRENT_LIABILITIES
+  NONCURRENT_LIABILITIES
+  TRADE_PAYABLES
+  OTHER_OPERATING_CURRENT_LIABILITIES
+  CURRENT_BORROWINGS
+  NONCURRENT_BORROWINGS
+  CURRENT_LEASE_LIABILITIES
+  NONCURRENT_LEASE_LIABILITIES
+  TOTAL_EQUITY
+  EQUITY_ATTRIBUTABLE_TO_OWNERS
+  ORDINARY_EQUITY
+  NON_CONTROLLING_INTERESTS
+  PREFERRED_EQUITY
+  CASH_GENERATED_FROM_OPERATIONS
+  PPE_PURCHASES
+  INTANGIBLE_PURCHASES
+  OTHER_CAPITAL_INVESTMENT
+  CAPEX
+  BORROWING_PROCEEDS
+  BORROWING_REPAYMENTS
+  LEASE_PRINCIPAL_PAYMENTS
+  DIVIDENDS_PAID
+  INTEREST_PAID
+  INCOME_TAX_PAID
+  ORDINARY_SHARES_OUTSTANDING
+  WEIGHTED_AVG_BASIC_SHARES
+  WEIGHTED_AVG_DILUTED_SHARES
+  SHARE_PRICE
+  MARKET_CAP
+  DIVIDEND_PER_SHARE
+  EQUITY_MARKET_VALUE
+  DEBT_MARKET_VALUE
+  RISK_FREE_RATE
+  EQUITY_BETA
+  EQUITY_RISK_PREMIUM
+  COST_OF_DEBT
+  TERMINAL_GROWTH_RATE
+  FORECAST_TAX_RATE
+  FORECAST_REVENUE_GROWTH
+  FORECAST_OPERATING_MARGIN
+  FORECAST_CAPEX_RATIO
+  FORECAST_NWC_RATIO
+  NON_OPERATING_ASSETS
+  PREFERRED_CLAIMS
+  GROSS_EARNINGS
+  INTEREST_INCOME
+  BANK_INTEREST_EXPENSE
+  NET_INTEREST_INCOME
+  FEE_COMMISSION_INCOME
+  NET_FEE_COMMISSION_INCOME
+  CREDIT_IMPAIRMENT_EXPENSE
+  CUSTOMER_DEPOSITS
+  LOANS_TO_CUSTOMERS
+  REGULATORY_CAPITAL_RATIO
+  NON_PERFORMING_LOAN_RATIO
+  FINANCING_CASH_FLOW
+  INVESTING_CASH_FLOW
+  PROFIT_FROM_CONTINUING_OPERATIONS
+  TOTAL_EQUITY_AND_LIABILITIES
+  DEPRECIATION_AND_AMORTISATION
+  NET_OPERATING_INCOME
+  NON_INTEREST_INCOME
+  GROSS_REVENUE
+  NET_REVENUE
+  OPERATING_REVENUE
+  NET_SALES
+}
+
+enum FinancialUnitKind {
+  CURRENCY
+  CURRENCY_PER_SHARE
+  SHARES
+  RATIO
 }
 
 enum FinancialPeriodType {
@@ -221,7 +335,10 @@ model FinancialMetric {
   metricCode          FinancialMetricCode
   value               Decimal                      @db.Decimal(65, 20)
   reportedValue       Decimal                      @db.Decimal(65, 20)
-  currency            String                       @db.VarChar(3)
+  currency            String?                      @db.VarChar(3)
+  unitKind            FinancialUnitKind            @default(CURRENCY)
+  reportedLabel       String?
+  dictionaryVersion   Int?
   reportedUnit        String
   fiscalYear          Int?
   periodType          FinancialPeriodType

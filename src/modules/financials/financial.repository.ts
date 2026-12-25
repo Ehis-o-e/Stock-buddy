@@ -1,6 +1,8 @@
-import type { Prisma } from '@prisma/client';
+import type { FinancialMetricCode, Prisma } from '@prisma/client';
 import { repositoryClient, runRepositoryTransaction } from '@app-core/repository';
-import type { FinancialMetricDraft, FinancialQuery } from './financial.schema';
+import type { FinancialMetricDraft, FinancialQuery, HistoryOptions, HistoryRead } from './financial.schema';
+import { observationKey } from './financial-normalization';
+import { financialDate, initialFiscalYearCount, isFullFiscalYear, type FiscalYearWindow } from './financial-period';
 
 const publicFields = {
     id: true,
@@ -10,6 +12,7 @@ const publicFields = {
     value: true,
     reportedValue: true,
     currency: true,
+    unitKind: true,
     reportedUnit: true,
     fiscalYear: true,
     periodType: true,
@@ -48,9 +51,32 @@ const publicFields = {
 
 export type FinancialMetricRow = Prisma.FinancialMetricGetPayload<{ select: typeof publicFields }>;
 
+const historyFields = {
+    ...publicFields,
+    reportedLabel: true,
+    sourceDocument: { select: {
+        ...publicFields.sourceDocument.select, companyId: true, checksum: true, revision: true
+    } }
+} satisfies Prisma.FinancialMetricSelect;
+
+export type AnnualCandidate = Prisma.FinancialMetricGetPayload<{ select: typeof historyFields }>;
+const historyRowLimit = 1_000;
+
+/** Find the stored consolidated provider figures an operator can corroborate against an audited statement. */
+export function listProviderNetIncomeForReview(companyId: string, years: number[]) {
+    return repositoryClient.financialMetric.findMany({
+        where: { companyId, fiscalYear: { in: years }, metricCode: 'NET_INCOME', currency: 'NGN',
+            statementType: 'INCOME', statementBasis: 'CONSOLIDATED', flowType: 'FLOW',
+            extractionOrigin: 'PROVIDER_SUPPLIED', providerCheckStatus: { not: 'FAIL' }, consistencyStatus: { not: 'DISCREPANCY' } },
+        select: { fiscalYear: true, periodLabel: true, periodType: true, periodStart: true, periodEnd: true,
+            value: true, reportedValue: true, reportedUnit: true, currency: true }
+    });
+}
+
 type FinancialMetricFilters = Pick<FinancialQuery, 'year' | 'period' | 'statement' | 'scope'> & {
     limit: number;
     offset: number;
+    window?: FiscalYearWindow;
 };
 
 const statementTypes = {
@@ -59,19 +85,43 @@ const statementTypes = {
     cashflow: 'CASHFLOW'
 } as const;
 
+type FinancialScope = Pick<FinancialQuery, 'statement' | 'scope'>;
+
+/** Read a bounded inventory of recent fiscal years and statement types without loading individual metric rows. */
+export function listFiscalYearCoverage(companyId: string, scope: FinancialScope) {
+    // Seven period types and three statement types can contribute at most 21 rows per fiscal year.
+    return repositoryClient.financialMetric.groupBy({
+        by: ['fiscalYear', 'statementType', 'periodType'],
+        where: { ...financialScope(companyId, scope), fiscalYear: { not: null } },
+        orderBy: [{ fiscalYear: 'desc' }, { statementType: 'asc' }, { periodType: 'asc' }],
+        take: initialFiscalYearCount * 21
+    });
+}
+
+export type FiscalYearCoverage = Awaited<ReturnType<typeof listFiscalYearCoverage>>;
+
+/** Apply the same issuer, statement and reporting scope to coverage and metric reads. */
+function financialScope(companyId: string, { statement, scope }: FinancialScope): Prisma.FinancialMetricWhereInput {
+    return {
+        companyId, statementBasis: scope === 'group' ? 'CONSOLIDATED' : 'STANDALONE',
+        ...(statement !== 'all' && { statementType: statementTypes[statement] })
+    };
+}
+
 // Read only the requested company, period, and statement basis.
 export async function listMetrics(companyId: string, filters: FinancialMetricFilters) {
+    const periodOrder: Prisma.FinancialMetricOrderByWithRelationInput[] = filters.window
+        ? [{ fiscalYear: 'desc' }, { periodEnd: { sort: 'desc', nulls: 'last' } }]
+        : [{ periodEnd: 'desc' }, { fiscalYear: 'desc' }];
     const rows = await repositoryClient.financialMetric.findMany({
         where: {
-            companyId,
+            ...financialScope(companyId, filters),
+            ...(filters.window && { fiscalYear: { gte: filters.window.firstYear, lte: filters.window.lastYear } }),
             ...(filters.year !== undefined && { fiscalYear: filters.year }),
-            ...(filters.period && { periodLabel: filters.period }),
-            ...(filters.statement !== 'all' && { statementType: statementTypes[filters.statement] }),
-            statementBasis: filters.scope === 'group' ? 'CONSOLIDATED' : 'STANDALONE'
+            ...(filters.period && { periodLabel: filters.period })
         },
         orderBy: [
-            { periodEnd: 'desc' },
-            { fiscalYear: 'desc' },
+            ...periodOrder,
             { metricCode: 'asc' },
             { createdAt: 'desc' },
             { id: 'asc' }
@@ -84,72 +134,106 @@ export async function listMetrics(companyId: string, filters: FinancialMetricFil
     return { rows: rows.slice(0, filters.limit), hasMore: rows.length > filters.limit };
 }
 
-// Preserve an existing row for retries and link changed values to the prior report.
-export function saveMetrics(companyId: string, drafts: FinancialMetricDraft[]) {
-    return runRepositoryTransaction(async (client) => {
-        const ingestionKeys = drafts.map(({ ingestionKey }) => ingestionKey);
-        const existing = await client.financialMetric.findMany({
-            where: { ingestionKey: { in: ingestionKeys } }, select: publicFields
+/** Read annual facts for the analysis vocabulary, including the preceding comparison year. */
+export function readAnnualCandidates(companyId: string, { basis, years }: HistoryOptions, codes: FinancialMetricCode[]) {
+    return repositoryClient.$transaction(async (client) => {
+        const annual = {
+            companyId, statementBasis: basis, periodType: 'FY', fiscalYear: { gte: 1, lte: 9999 },
+            metricCode: { in: codes }
+        } satisfies Prisma.FinancialMetricWhereInput;
+        const newestFirst = [{ fiscalYear: 'desc' }, { id: 'asc' }] satisfies Prisma.FinancialMetricOrderByWithRelationInput[];
+        const dated = await client.financialMetric.findMany({
+            where: { ...annual, flowType: 'FLOW', periodStart: { not: null }, periodEnd: { not: null },
+                providerCheckStatus: { not: 'FAIL' }, consistencyStatus: { not: 'DISCREPANCY' } },
+            orderBy: newestFirst, take: historyRowLimit + 1,
+            select: { fiscalYear: true, periodStart: true, periodEnd: true }
         });
-        const existingByKey = new Map(existing.map((row) => [row.ingestionKey, row]));
-        const newDrafts = drafts.filter(({ ingestionKey }) => !existingByKey.has(ingestionKey));
-        const priorRows = newDrafts.length ? await client.financialMetric.findMany({
-            where: {
-                companyId,
-                OR: newDrafts.map((draft) => ({
-                    metricCode: draft.metricCode,
-                    periodType: draft.periodType,
-                    periodLabel: draft.periodLabel,
-                    periodStart: draft.periodStart,
-                    periodEnd: draft.periodEnd,
-                    statementType: draft.statementType,
-                    statementBasis: draft.statementBasis
-                }))
-            },
-            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            select: { id: true, metricCode: true, periodType: true, periodLabel: true,
-                periodStart: true, periodEnd: true, statementType: true, statementBasis: true,
-                value: true, ingestionKey: true }
-        }) : [];
-        const priorByIdentity = new Map(priorRows.map((row) => [identityKey(row), row]));
-        const creates = newDrafts.map((draft) => {
-            const prior = priorByIdentity.get(identityKey(draft));
-            return { ...draft, companyId,
-                restatesId: prior && prior.value.toString() !== draft.value ? prior.id : null };
+        const confirmed = dated.slice(0, historyRowLimit).find(({ periodStart, periodEnd }) =>
+            isFullFiscalYear(financialDate(periodStart), financialDate(periodEnd)));
+        const labeled = confirmed ? null : await client.financialMetric.findFirst({
+            where: annual, orderBy: newestFirst, select: { fiscalYear: true }
         });
-
-        if (creates.length) {
-            await client.financialMetric.createMany({ data: creates, skipDuplicates: true });
-        }
+        const anchorYear = confirmed?.fiscalYear ?? labeled?.fiscalYear ?? null;
+        const anchorStatus: HistoryRead['anchorStatus'] = confirmed ? 'CONFIRMED'
+            : anchorYear !== null ? 'LABEL_ONLY' : 'NONE';
+        if (anchorYear === null) return { anchorYear, anchorStatus, rows: [], truncated: false };
 
         const rows = await client.financialMetric.findMany({
-            where: { ingestionKey: { in: ingestionKeys } }, select: publicFields
+            where: { ...annual,
+                fiscalYear: { gte: Math.max(1, anchorYear - years), lte: anchorYear } },
+            orderBy: newestFirst,
+            select: historyFields,
+            take: historyRowLimit + 1
         });
-        const rowsByKey = new Map(rows.map((row) => [row.ingestionKey, row]));
-        const missingSourceLinks = drafts.filter((draft) => {
-            const row = rowsByKey.get(draft.ingestionKey);
-            return row && !row.sourceDocumentId && draft.sourceDocumentId;
-        });
-        for (const draft of missingSourceLinks) {
-            await client.financialMetric.updateMany({
-                where: { ingestionKey: draft.ingestionKey, sourceDocumentId: null },
-                data: { sourceDocumentId: draft.sourceDocumentId }
-            });
-        }
-        const completed = missingSourceLinks.length
-            ? await client.financialMetric.findMany({ where: { ingestionKey: { in: ingestionKeys } }, select: publicFields })
-            : rows;
-        const completedByKey = new Map(completed.map((row) => [row.ingestionKey, row]));
-        return drafts.flatMap(({ ingestionKey }) => {
-            const row = completedByKey.get(ingestionKey);
-            return row ? [row] : [];
-        });
-    });
+        const truncated = rows.length > historyRowLimit || (!confirmed && dated.length > historyRowLimit);
+        return { anchorYear, anchorStatus, rows: rows.slice(0, historyRowLimit), truncated };
+    }, { isolationLevel: 'RepeatableRead' });
 }
 
-function identityKey(row: Pick<FinancialMetricDraft, 'metricCode' | 'periodType' | 'periodLabel' |
-    'periodStart' | 'periodEnd' | 'statementType' | 'statementBasis'>) {
-    return JSON.stringify([row.metricCode, row.periodType, row.periodLabel,
-        row.periodStart?.toISOString() ?? null, row.periodEnd?.toISOString() ?? null,
-        row.statementType, row.statementBasis]);
+const writeBatchSize = 500;
+const observationFields = {
+    id: true, value: true, metricCode: true, statementType: true, statementBasis: true, periodType: true,
+    periodBasis: true, periodLabel: true, periodStart: true, periodEnd: true, fiscalYear: true, currency: true
+} satisfies Prisma.FinancialMetricSelect;
+
+/** Merge one issuer's batch. Concurrent retries converge on unique ingestion keys and source links fill only once. */
+export function saveMetrics(companyId: string, drafts: FinancialMetricDraft[]) {
+    return runRepositoryTransaction(async (client) => {
+        const creates: Prisma.FinancialMetricCreateManyInput[] = [];
+        const links = new Map<string, string[]>();
+        const batches = Array.from({ length: Math.ceil(drafts.length / writeBatchSize) }, (_, index) =>
+            drafts.slice(index * writeBatchSize, (index + 1) * writeBatchSize));
+
+        // Read prior observations before inserting this batch so two new conflicting rows have no inferred ordering.
+        for (const batch of batches) {
+            const existing = await client.financialMetric.findMany({
+                where: { companyId, ingestionKey: { in: [...new Set(batch.flatMap(
+                    ({ ingestionKey, legacyIngestionKey }) => legacyIngestionKey ? [ingestionKey, legacyIngestionKey] : [ingestionKey]
+                ))] } },
+                select: { ingestionKey: true, sourceRow: true }
+            });
+            const existingByKey = new Map(existing.map((row) => [row.ingestionKey, row]));
+            const unmatched = batch.filter((draft) => !existingByKey.has(draft.ingestionKey) &&
+                (!draft.legacyIngestionKey || !existingByKey.has(draft.legacyIngestionKey) ||
+                    existingByKey.get(draft.legacyIngestionKey)?.sourceRow !== draft.sourceRow));
+            const dates = [...new Map(unmatched.flatMap(({ periodEnd }) =>
+                periodEnd ? [[periodEnd.toISOString(), periodEnd] as const] : [])).values()];
+            const priorRows = unmatched.length ? await client.financialMetric.findMany({
+                where: { companyId, OR: [
+                    { periodLabel: { in: [...new Set(unmatched.map(({ periodLabel }) => periodLabel))] } },
+                    ...(dates.length ? [{ periodEnd: { in: dates } }] : [])
+                ] },
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                select: observationFields
+            }) : [];
+            const priorByObservation = new Map(priorRows.reverse().map((row) => [observationKey(row), row]));
+
+            for (const { legacyIngestionKey, ...draft } of batch) {
+                const legacy = legacyIngestionKey ? existingByKey.get(legacyIngestionKey) : undefined;
+                const stored = existingByKey.get(draft.ingestionKey) ?? (legacy?.sourceRow === draft.sourceRow ? legacy : undefined);
+                if (!stored) {
+                    const prior = priorByObservation.get(observationKey(draft));
+                    creates.push({ ...draft, companyId,
+                        restatesId: prior && !prior.value.eq(draft.value) ? prior.id : null });
+                }
+                if (draft.sourceDocumentId) {
+                    const keys = links.get(draft.sourceDocumentId) ?? [];
+                    keys.push(stored?.ingestionKey ?? draft.ingestionKey);
+                    links.set(draft.sourceDocumentId, keys);
+                }
+            }
+        }
+
+        for (let offset = 0; offset < creates.length; offset += writeBatchSize) {
+            await client.financialMetric.createMany({ data: creates.slice(offset, offset + writeBatchSize), skipDuplicates: true });
+        }
+        for (const [sourceDocumentId, keys] of links) {
+            for (let offset = 0; offset < keys.length; offset += writeBatchSize) {
+                await client.financialMetric.updateMany({
+                    where: { companyId, ingestionKey: { in: keys.slice(offset, offset + writeBatchSize) }, sourceDocumentId: null },
+                    data: { sourceDocumentId }
+                });
+            }
+        }
+    });
 }

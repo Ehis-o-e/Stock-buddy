@@ -140,6 +140,17 @@ Endpoints are `GET /stocks/:ticker/documents` and `GET /documents/:id`. Review a
 - Implement future financial calculations as deterministic TypeScript functions.
 - Claim API or permanent storage rights only after checking the relevant documentation or agreement.
 
+## Commenting and Documentation Standards
+
+- **Draft the contract first.** For a new or changed interface, write its intended behavior beside the declaration before implementing it. If callers need a long list of exceptions or internal steps to use it correctly, revisit the interface while it is still easy to change.
+- **Document what callers need.** Use doc comments at module entry points and exported functions to describe their purpose, input constraints, return semantics, side effects, and failure behavior where relevant. A company lookup caller should be able to tell a genuine no-match from a provider timeout without reading the service body.
+- **Make comments add information.** Keep the short function comments required by the coding style. Write for a first-time reader and use the comment to capture a meaningful guarantee, assumption, or reason that the name and types leave implicit. For fields and values, spell out details such as units, sentinel values, or whether a page number is a one-based PDF position or a printed page label. [Coding style](CODING_STYLE.md#simplicity-and-encapsulation)
+- **Explain implementation decisions where they matter.** At meaningful steps in a workflow, explain the intent, ordering constraint, or invariant the step protects. For example, evidence must reference a specific document version so a corrected filing cannot change what an existing citation points to. Let the code show the mechanics.
+- **Keep shared rules discoverable.** Describe a rule that spans modules once, at its owning schema, type, interface, or design note. Point to that explanation from dependent code a maintainer would need to review when the rule changes.
+- **Update documentation with behavior.** In the same change, check that affected contracts and comments agree with the code, and revise or remove stale explanations.
+
+Adapted from Chapters 12, 13, and 15 of John Ousterhout’s [*A Philosophy of Software Design*](https://web.stanford.edu/~ouster/cgi-bin/book.php).
+
 ## Implementation and recovery
 
 1. Inspect the repository, scripts, Prisma version, schema, migrations, entry points, tests, and deployment files.

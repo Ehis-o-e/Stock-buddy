@@ -6,6 +6,9 @@ import { appLogger } from '@app-core/logger';
 import { getAuthConfig } from './modules/auth/auth.config';
 import { checkDatabase } from './config/database';
 import { getRateLimitConfig } from './config/rate-limit';
+import * as analysisSnapshots from './modules/analysis/analysis.repository';
+import { createAnalysisRouter } from './modules/analysis/analysis.routes';
+import { createAnalysisService } from './modules/analysis/analysis.service';
 import { createAuthRouter } from './modules/auth/auth.route';
 import { createAuthService } from './modules/auth/auth.service';
 import { createTickerngFilingsLookup, createTickerngFinancialsLookup, createTickerngProvider } from './integrations/tickerng/tickerng.client';
@@ -62,10 +65,10 @@ export function createApp({
     }
     const catalogue = createCompanyCatalogue(companyProvider);
     const sourceService = createSourceService(filingsLookup);
+    const financials = createFinancialService({ sourceService, lookup: financialsLookup });
     app.use('/api/v1', createSourceRouter(sourceService));
-    app.use('/api/v1', createFinancialRouter(createFinancialService({
-        sourceService, lookup: financialsLookup
-    })));
+    app.use('/api/v1', createFinancialRouter(financials));
+    app.use('/api/v1', createAnalysisRouter(createAnalysisService({ catalogue, financials, snapshots: analysisSnapshots })));
     app.use('/api/v1/stocks', createCompanyRouter(catalogue));
     app.use((_req, res) => sendError(res, 'Route not found', 'NOT_FOUND', 404));
     const handleError: ErrorRequestHandler = (error, _req, res, next) => {

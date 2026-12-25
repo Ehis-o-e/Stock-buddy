@@ -159,3 +159,70 @@ Run `pnpm db:migrate` before `pnpm dev`. To verify against a disposable
 PostgreSQL instance, set `RUN_DB_TESTS=true`, apply the migrations there, and
 run `pnpm test`. The Source & Evidence tests use a synthetic PDF and mocked
 network requests.
+
+## Financials
+
+Use `GET /api/v1/stocks/:ticker/financials?year=2025&statement=income&scope=group`
+for a fiscal year and statement. Omit both `year` and `period` for the latest
+five fiscal years. The default view reads PostgreSQL first and uses one
+TickerNG request without a period filter to fill gaps. When the provider has
+less history, subsequent reads reuse the available rows for five minutes before
+checking again. `data.history` reports the year window and years with stored
+observations independently of the page size. A provider failure during backfill
+returns available cached rows with `importError`.
+
+`statement` defaults to `all` and `scope` defaults to `group`. Use `nextCursor`
+to continue the same filters and fiscal year window from PostgreSQL. Explicit
+`year` or `period` requests use the provider's single-period filter on a cache miss.
+
+The importer accepts batches up to 20,000 rows and 16 MiB of decoded JSON.
+It normalizes spacing, case, and punctuation and looks up the provider label and
+available printed labels exactly in the financial dictionary. A row must fit
+the candidate's statement and unit. Conflicting labels or multiple eligible keys
+leave it unresolved.
+Values are stored in base currency units, currency per share, shares, or decimal
+ratios. The database retains the reported label, amount, unit, dictionary version,
+and source references. Public responses expose the unit kind and citation
+metadata. Identical retries reuse the stored record, and conflicting amounts are
+preserved as separate observations.
+A TickerNG restatement label is exposed as `providerRestated` and remains
+separate from both arithmetic checks and independent verification.
+
+When the request imports data, `data.import` reports accepted, withheld,
+ignored, unknown-label, and duplicate rows, plus issue counts. Unknown labels are
+included in the ignored count. `PARTIAL` indicates a row issue
+such as a rejected unit, conflicting amounts, or missing period dates. An
+unsupported metric counts as ignored. A confirmed empty result returns
+`FINANCIAL_DATA_NOT_FOUND`. A batch whose relevant rows were all rejected returns
+`FINANCIAL_PROVIDER_INVALID_RESPONSE` with issue counts.
+
+Enable `TICKERNG_ALLOW_FINANCIAL_DATA_STORAGE` only when the TickerNG agreement
+covers the retention and display of the figures and citation metadata used by
+this endpoint. The importer processes the full response in memory and stores
+normalized metric records. [TickerNG API reference](https://www.tickerng.com/developers)
+
+Annual analysis defaults to five years and reads stored observations with
+compatible dates, units, and accounting definitions. For example, gross profit and revenue can supply gross
+margin. Total net income requires an explicit total-earnings label or the
+reviewed-filing workflow below. EPS growth also requires a comparable share
+basis across periods. An operator can use the financial service's `refresh`
+operation to import newly supported keys for an issuer with cached metrics.
+
+### Confirm annual profit from a reviewed statement
+
+Use the operator import after checking that the filing's consolidated income
+statement shows total group profit in the selected columns. Record each column's
+fiscal dates, amount in thousands of naira, and the physical PDF pages that
+support the amount and opening date. Use a source that you have permission to
+cite and whose structured financial facts you have permission to retain.
+
+The bundled GTCO review uses the FY2024 and FY2025 columns of the 2025 audited
+annual report. `GET /api/v1/stocks/GTCO/analysis?years=2&basis=CONSOLIDATED`
+matches those columns to the TickerNG figures already in PostgreSQL. It saves
+the matched annual figures and their filing references as part of that request.
+Once both years match, FY2025 net income growth is about −14.94%. The original
+provider rows are preserved and repeat requests reuse the reviewed observations
+and snapshot. [GTCO audited income statement](https://gtco-plc.files.svdcdn.com/production/annual-reports/2025-annual-report/GTCO-2025-Annual-Report.pdf?dm=1776845247#page=127)
+
+Trusted operators can import other reviewed files with
+`pnpm.cmd financials:review-annual-income <review.json>`.

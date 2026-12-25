@@ -2,13 +2,15 @@ import { createHash } from 'node:crypto';
 import { isAppError, throwAppError } from '@app-core/errors';
 import { z } from 'zod';
 import { findByTicker } from '../companies/company.repository';
-import { findChecksummedVersion, getDocument, getVersion, listDocuments, listPassages, saveDocuments, savePassages } from './source.repository';
+import { findChecksummedVersion, findDocumentsByUrl, getDocument, getVersion, listDocuments, listPassages,
+    saveDocuments, savePassages } from './source.repository';
 import { checksumSchema, passageDraft, sourceRecord, tickerngFilings, type DocumentQuery, type PassageDraft } from './source.schema';
 
 const ngxOrigin = 'https://doclib.ngxgroup.com';
 const noFilingTtl = 5 * 60_000;
 
 type StoredCompany = NonNullable<Awaited<ReturnType<typeof findByTicker>>>;
+type CompanyReference = Pick<StoredCompany, 'id' | 'ticker'>;
 
 // Use PostgreSQL for known filings and share concurrent discovery requests for one issuer.
 export function createSourceService(lookup: (ticker: string) => Promise<unknown>) {
@@ -42,8 +44,28 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
         await discover(await requireStored(() => findByTicker(ticker), 'Company not found'));
     }
 
+    /** Resolve exact citation URLs to versions. A missing or ambiguous URL remains a provider citation. */
+    async function resolveReferences(company: CompanyReference, urls: string[]) {
+        const references = new Map<string, string | null>();
+        if (!urls.length) return references;
+        let documents = await findDocumentsByUrl(company.id, urls);
+        if (!documents.length && (emptyUntil.get(company.id) ?? 0) <= Date.now() &&
+            !(await listDocuments(company.id, { limit: 1, offset: 0 })).length) {
+            try {
+                await discover(company);
+                documents = await findDocumentsByUrl(company.id, urls);
+            } catch (error) {
+                if (!isAppError(error) || !error.errorCode.startsWith('SOURCE_PROVIDER_')) throw error;
+            }
+        }
+        for (const { id, sourceUrl } of documents) {
+            references.set(sourceUrl, references.has(sourceUrl) ? null : id);
+        }
+        return references;
+    }
+
     // Validate the whole response before storing any metadata.
-    async function discover(company: StoredCompany) {
+    async function discover(company: CompanyReference) {
         const active = pending.get(company.id);
         if (active) return active;
         const work = (async () => {
@@ -81,7 +103,7 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
         return work;
     }
 
-    return { list, get, refresh };
+    return { list, get, refresh, resolveReferences };
 }
 
 // Register metadata that an operator has permission to retain and display.

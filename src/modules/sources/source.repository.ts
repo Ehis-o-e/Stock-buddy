@@ -17,6 +17,13 @@ export const listDocuments = (companyId: string, { limit, offset }: DocumentQuer
         skip: offset, take: limit + 1, select: publicFields
     });
 
+/** Find all metadata versions matching the citations in one financial batch. */
+export function findDocumentsByUrl(companyId: string, urls: string[]) {
+    return repositoryClient.sourceDocument.findMany({
+        where: { companyId, sourceUrl: { in: urls } }, select: { id: true, sourceUrl: true }
+    });
+}
+
 // Read the public metadata for one version.
 export const getDocument = (id: string) =>
     repositoryClient.sourceDocument.findUnique({ where: { id }, select: publicFields });

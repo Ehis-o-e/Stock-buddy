@@ -91,7 +91,9 @@ export function createTickerngFilingsLookup(
     };
 }
 
-// Read documented TickerNG financial statement lines without storing provider credentials.
+const financialResponseByteLimit = 16 * 1024 * 1024;
+
+/** Read the requested TickerNG financial statements within a decoded response-size limit. */
 export function createTickerngFinancialsLookup(
     key = process.env.TICKERNG_API_KEY?.trim(),
     allowStorage = process.env.TICKERNG_ALLOW_FINANCIAL_DATA_STORAGE === 'true',
@@ -108,6 +110,6 @@ export function createTickerngFinancialsLookup(
         url.searchParams.set('includeUnverified', String(query.includeUnverified));
         if (query.period) url.searchParams.set('period', query.period);
         const signal = AbortSignal.timeout(15_000);
-        return readBody(await request(url, signal), signal);
+        return readBody(await request(url, signal), signal, financialResponseByteLimit);
     };
 }
