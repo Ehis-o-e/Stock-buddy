@@ -2,6 +2,11 @@ import { Response } from 'express';
 import { ApiResponse } from '../types';
 import { MESSAGES } from '@app-core/messages';
 
+/** Keep the required credit on provider metadata that was saved before its import was retired. */
+export function withStoredProviderAttribution<T extends object>(record: T, provider: string | null) {
+    return provider === 'INVESTO' ? { ...record, dataAttribution: 'Data: Investo — investo.ng' } : record;
+}
+
 export const sendSuccess = <T>(
     res: Response,
     data: T,

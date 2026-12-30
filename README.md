@@ -162,6 +162,10 @@ network requests.
 
 ## Financials
 
+The [40 core formulas](FINANCIAL_ENGINE_PHASE_0.md) define the planned
+calculation scope. The [TickerNG audit](docs/tickerng-historical-data-audit.md#5-calculation-coverage)
+tracks which of their inputs are available from provider data and reviewed filings.
+
 Use `GET /api/v1/stocks/:ticker/financials?year=2025&statement=income&scope=group`
 for a fiscal year and statement. Omit both `year` and `period` for the latest
 five fiscal years. The default view reads PostgreSQL first and uses one
@@ -201,12 +205,87 @@ covers the retention and display of the figures and citation metadata used by
 this endpoint. The importer processes the full response in memory and stores
 normalized metric records. [TickerNG API reference](https://www.tickerng.com/developers)
 
-Annual analysis defaults to five years and reads stored observations with
-compatible dates, units, and accounting definitions. For example, gross profit and revenue can supply gross
-margin. Total net income requires an explicit total-earnings label or the
-reviewed-filing workflow below. EPS growth also requires a comparable share
-basis across periods. An operator can use the financial service's `refresh`
-operation to import newly supported keys for an issuer with cached metrics.
+### Capture raw historical financials
+
+Run a preview with an authorized `TICKERNG_API_KEY` to inspect what TickerNG
+returns for a ticker and scope. The command prints the row count and outcome.
+It processes the response in memory and makes no database writes.
+
+```powershell
+pnpm exec ts-node scripts/ingest-financial-history.ts GTCO --scope=group
+```
+
+The command requests all statements once per scope. The target is FY2020–FY2025.
+The response can include other periods and unresolved labels. It retains the
+whole response as supplied so comparative columns survive. A complete capture
+means the provider's reported total matches the returned rows and the response
+has no pagination or partial-response markers. The financials endpoint has no
+documented paging contract. A partial response, timeout, rate limit, or invalid
+payload is an error. A complete response with zero rows reports `no_data`.
+[TickerNG API reference](https://www.tickerng.com/developers)
+[TickerNG historical audit](docs/tickerng-historical-data-audit.md#1-retrieval-and-scope)
+
+Use `--store` after applying migrations and confirming that the written
+TickerNG agreement for the account permits permanent retention of whole raw
+responses, including periods outside the target window, original source row
+text, and filing citations. Put the provider agreement or written permission
+reference in `TICKERNG_RAW_FINANCIAL_RETENTION_REF`. The public terms do not
+establish this permission. [TickerNG terms](https://www.tickerng.com/terms)
+
+Store mode requires an existing NGX company. By default it reuses the most
+recent successful capture, including a confirmed empty response. Add `--refresh`
+to query TickerNG again. An identical response updates the successful retrieval
+timestamps on the existing capture. Changed responses get a new capture and keep
+earlier versions available. A failed or incomplete refresh leaves the previous
+successful capture available. Each capture contains the exact decoded response
+bytes in a separate PostgreSQL table, including the row's original filing URL,
+provider page hint, and status. Use the capture ID and original row position to
+refer to an observation.
+
+### Review historical financial label mappings
+
+Pass an authorized capture ID from the ingestion command to review its labels.
+The optional status filter limits the rows in the report. Totals still cover the
+whole capture.
+
+```powershell
+pnpm exec ts-node scripts/map-financial-history.ts <capture-id> --status=ambiguous
+```
+
+The report records one outcome per raw item. `matched` identifies a canonical
+field. `ambiguous` records conflicting or insufficient evidence. `unmatched`
+identifies a label without a recognized concept. `out_of_scope` identifies a
+recognized concept outside the historical inputs. Rule IDs, dictionary and
+mapping versions, and the observed context explain each outcome. Use the capture
+ID and zero-based row index to retrieve the exact original value. The report
+includes original labels, period strings, units, filing references, and provider
+page hints for internal review.
+
+TickerNG's audited responses provide filing and page references. Use explicit
+section evidence for parent headings and neighboring rows. Similar labels or
+adjacent provider items can still belong to different sections or periods.
+The command reads the archive using the existing retention reference and makes
+no provider requests or database writes. Keep reports internal.
+
+### Financial data normalization
+
+The TickerNG integration validates the statement batch and its issuer. The
+[normalization module](src/modules/financial-normalization/normalize-financial-batch.ts)
+maps reported labels to metric codes, converts amounts to base units, and
+returns normalized observations with row-level issues. Each observation keeps
+its reported amount, unit, reporting scope, dates, and source citation where
+available. Unresolved fiscal dates remain unknown until supported by evidence.
+
+Financials reads PostgreSQL first, imports from TickerNG when needed, and
+links observations to known document versions before storing them. Repeating
+an import reuses matching observations. Older Investo records retain their
+provenance in PostgreSQL and stay outside current financial results and coverage.
+
+Refresh a stored issuer using the same importer as the API.
+
+```powershell
+pnpm exec ts-node scripts/refresh-financials.ts ZENITHBANK --scope=group
+```
 
 ### Confirm annual profit from a reviewed statement
 
@@ -216,13 +295,10 @@ fiscal dates, amount in thousands of naira, and the physical PDF pages that
 support the amount and opening date. Use a source that you have permission to
 cite and whose structured financial facts you have permission to retain.
 
-The bundled GTCO review uses the FY2024 and FY2025 columns of the 2025 audited
-annual report. `GET /api/v1/stocks/GTCO/analysis?years=2&basis=CONSOLIDATED`
-matches those columns to the TickerNG figures already in PostgreSQL. It saves
-the matched annual figures and their filing references as part of that request.
-Once both years match, FY2025 net income growth is about −14.94%. The original
-provider rows are preserved and repeat requests reuse the reviewed observations
-and snapshot. [GTCO audited income statement](https://gtco-plc.files.svdcdn.com/production/annual-reports/2025-annual-report/GTCO-2025-Annual-Report.pdf?dm=1776845247#page=127)
+The [GTCO review file](src/modules/financials/reviews/gtco-annual-income-2025.json)
+records the FY2024 and FY2025 columns of the 2025 audited annual report. The
+operator import checks each amount against its existing TickerNG observation
+before saving a separate verified record and filing reference.
 
-Trusted operators can import other reviewed files with
+Trusted operators can import reviewed files with
 `pnpm.cmd financials:review-annual-income <review.json>`.

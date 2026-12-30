@@ -5,7 +5,7 @@ import { NGX, type CompanyAliasDraft, type CompanyCandidate } from './company.ty
 
 const companyFields = {
     id: true, ticker: true, exchange: true, name: true, description: true,
-    listingStatus: true, sourceUrl: true, source: true, lastSyncedAt: true,
+    listingStatus: true, sourceUrl: true, source: true, lastQuoteDate: true, lastSyncedAt: true,
     sector: { select: { id: true, name: true } },
     aliases: {
         select: { alias: true, verificationStatus: true },
@@ -56,7 +56,7 @@ async function findExactCompanies({ query, ticker, sector, limit, after }: Compa
             ORDER BY ticker LIMIT ${limit + 1}
         )
         SELECT c.id, c.ticker, c.exchange, c.name, c.description, c."listingStatus"::text,
-               c."sourceUrl", c.source, c."lastSyncedAt", p.rank, p.ambiguous,
+               c."sourceUrl", c.source, c."lastQuoteDate", c."lastSyncedAt", p.rank, p.ambiguous,
                jsonb_build_object('id', s.id, 'name', s.name) AS sector,
                COALESCE((
                    SELECT jsonb_agg(jsonb_build_object('alias', a.alias, 'verificationStatus', a."verificationStatus")

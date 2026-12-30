@@ -8,7 +8,7 @@ type Metric = {
 };
 
 /** Bump when an existing label, context, or unit conversion can produce a different interpretation. */
-export const dictionaryVersion = 1;
+export const dictionaryVersion = 2;
 
 /** Keep aliases and their admissible financial context together. Empty aliases reserve an inactive key. */
 export const financialDictionary = {
@@ -101,6 +101,7 @@ export const financialDictionary = {
         'Long-term lease liabilities', 'Lease liabilities noncurrent']),
     TOTAL_EQUITY: balance(['Total equity', 'Total group equity', 'Total consolidated equity']),
     EQUITY_ATTRIBUTABLE_TO_OWNERS: balance(['Equity attributable to owners of the parent',
+        'Capital and reserves attributable to equity holders of the parent entity',
         'Equity attributable to equity holders of the parent', 'Equity attributable to shareholders of the parent',
         'Equity attributable to parent company', 'Equity attributable to the parent company', 'Equity attributable to the parent',
         'Equity attributable to owners of the group', 'Equity attributable to owner of the group',
@@ -113,9 +114,11 @@ export const financialDictionary = {
         'Equity attributable to parent company shareholders']),
     ORDINARY_EQUITY: balance(["Ordinary shareholders' equity", 'Common shareholders equity', 'Ordinary shareholders equity',
         'Ordinary shareholder equity', 'Ordinary equity', 'Common equity', 'Common stockholders equity',
-        'Common stockholder equity', "Common shareholders' equity"]),
+        'Common stockholder equity', "Common shareholders' equity", 'Equity attributable to ordinary shareholders',
+        'Equity attributable to common shareholders', 'Equity attributable to ordinary equity holders',
+        "Ordinary equity holders' equity"]),
     NON_CONTROLLING_INTERESTS: balance(['Non-controlling interests', 'Minority interests', 'Noncontrolling interests',
-        'Minority interest']),
+        'Minority interest', 'Non-controlling interests in equity']),
     PREFERRED_EQUITY: inactive(),
     OPERATING_CASH_FLOW: cashflow(['Net cash generated from operating activities', 'Net cash provided by operating activities',
         'Net cash from operating activities', 'Net cash flow from operating activities', 'Net cash used in operating activities',
@@ -208,10 +211,24 @@ export const financialDictionary = {
 
 const aliases = indexAliases(financialDictionary);
 
+/** Verified historical aliases scoped to the naming review of archived captures. */
+export const historicalAliases = indexAliases({
+    // TickerNG audit, MTNN FY2025 group cash flow, item 746.
+    PPE_PURCHASES: { aliases: ['Acquisition of property and equipment'] }
+});
+
 /** Normalize spelling separators only. Words carrying accounting meaning survive the lookup. */
 export function normalizeLineItem(label: string) {
     return label.normalize('NFKC').toLowerCase().replace(/[\u2019']/g, '')
         .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+/** TickerNG may append group and company cells after the printed line label. */
+export function printedFinancialLabel(row: string) {
+    const separator = row.indexOf('  |  ');
+    if (separator < 0) return row;
+    const cells = row.slice(separator + 5);
+    return cells.startsWith('Group ') || cells.startsWith('Company ') ? row.slice(0, separator) : row;
 }
 
 /** Return every canonical key that has this exact normalized alias. Inactive keys never match. */

@@ -3,8 +3,9 @@ import prisma from '@app-core/db';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../../src/app';
-import { processFinancialBatch } from '../../../src/modules/financials/financial-normalization';
-import { financialQuery, tickerngFinancialResponse } from '../../../src/modules/financials/financial.schema';
+import { tickerngFinancialResponse } from '../../../src/integrations/tickerng/tickerng-financials.schema';
+import { normalizeFinancialBatch } from '../../../src/modules/financial-normalization/normalize-financial-batch';
+import { financialQuery } from '../../../src/modules/financials/financial.schema';
 import { createFinancialService } from '../../../src/modules/financials/financial.service';
 import { registerDocument } from '../../../src/modules/sources/source.service';
 import { createSourceService } from '../../../src/modules/sources/source.service';
@@ -54,7 +55,6 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         if (!sectorId) return;
         const companies = await prisma.company.findMany({ where: { sectorId }, select: { id: true } });
         const companyIds = companies.map(({ id }) => id);
-        await prisma.analysisSnapshot.deleteMany({ where: { companyId: { in: companyIds } } });
         await prisma.financialMetric.deleteMany({ where: { companyId: { in: companyIds } } });
         await prisma.sourcePassage.deleteMany({ where: { sourceDocument: { companyId: { in: companyIds } } } });
         await prisma.sourceDocument.deleteMany({ where: { companyId: { in: companyIds } } });
@@ -152,7 +152,7 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         expect(empty.body.error.code).toBe('FINANCIAL_DATA_NOT_FOUND');
     });
 
-    it('feeds normalized facts to analysis while keeping a broad earnings label unresolved', async () => {
+    it('preserves standalone accounting labels and normalizes exact monetary, per-share, and ratio units', async () => {
         const annual = { statement: 'income', period: 'FY2025', periodStart: '2025-01-01', periodEnd: '2025-12-31', checks: 'ok' };
         const lookup = vi.fn(async () => ({ symbol: ticker, scope: 'company', items: [
             { ...annual, lineItem: '  Turnover  ', unit: 'NGN million', value: '1,000' },
@@ -166,6 +166,8 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         const imported = await api.get(base + '/financials?year=2025&scope=company').expect(200);
         expect(imported.body.data.metrics).toEqual(expect.arrayContaining([
             expect.objectContaining({ metricCode: 'REVENUE', value: '1000000000', unitKind: 'CURRENCY' }),
+            expect.objectContaining({ metricCode: 'GROSS_PROFIT', value: '400000000' }),
+            expect.objectContaining({ metricCode: 'NET_INCOME', value: '80000000' }),
             expect.objectContaining({ metricCode: 'BASIC_EPS', value: '2.5', unitKind: 'CURRENCY_PER_SHARE' }),
             expect.objectContaining({ metricCode: 'REGULATORY_CAPITAL_RATIO', value: '0.16', unitKind: 'RATIO', currency: null })
         ]));
@@ -173,15 +175,12 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         const stored = await prisma.financialMetric.findFirstOrThrow({
             where: { company: { ticker }, metricCode: 'REVENUE', statementBasis: 'STANDALONE' }
         });
-        expect(stored).toMatchObject({ reportedLabel: '  Turnover  ', dictionaryVersion: 1 });
+        expect(stored).toMatchObject({ reportedLabel: '  Turnover  ', dictionaryVersion: 2 });
 
-        const analyzed = await api.get(base + '/analysis?years=1&basis=STANDALONE').expect(200);
-        expect(analyzed.body.data.results).toEqual(expect.arrayContaining([
-            expect.objectContaining({ resultId: '2025:gross_margin', status: 'CALCULATED', value: '40' }),
-            expect.objectContaining({ resultId: '2025:net_margin', status: 'UNAVAILABLE', missing: [
-                expect.objectContaining({ code: 'TOTAL_NET_INCOME', reason: 'UNKNOWN_ACCOUNTING_DEFINITION' })
-            ] })
-        ]));
+        const netIncome = await prisma.financialMetric.findFirstOrThrow({
+            where: { company: { ticker }, metricCode: 'NET_INCOME', statementBasis: 'STANDALONE' }
+        });
+        expect(netIncome.reportedLabel).toBe('Net income');
         expect(lookup).toHaveBeenCalledTimes(1);
     });
 
@@ -190,8 +189,8 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         const batch = { symbol: ticker, scope: 'group', items: [{ lineItem: 'revenue', value: '100', unit: 'NGN',
             period: '2022', source: { url: sourceUrl, page: 2, rowText: 'Revenue' } }] };
         const query = financialQuery.parse({ year: '2022' });
-        const { drafts: [{ legacyIngestionKey, ...draft }] } = processFinancialBatch(company.id, query,
-            tickerngFinancialResponse.parse(batch));
+        const { drafts: [{ legacyIngestionKey, ...draft }] } = normalizeFinancialBatch(tickerngFinancialResponse.parse(batch),
+            { companyId: company.id, selection: query });
         if (!legacyIngestionKey) throw new Error('Expected a legacy rowText ingestion key');
         const stored = await prisma.financialMetric.create({ data: { ...draft, ingestionKey: legacyIngestionKey,
             companyId: company.id } });
@@ -215,5 +214,26 @@ describe.skipIf(process.env.RUN_DB_TESTS !== 'true')('Financials API', () => {
         expect(response.body.error.code).toBe('NOT_FOUND');
         expect(unknownCompanyProvider).not.toHaveBeenCalled();
         expect(unknownFinancialsLookup).not.toHaveBeenCalled();
+    });
+
+    it('keeps archived observations in PostgreSQL while importing and returning only current provider facts', async () => {
+        const company = await prisma.company.findUniqueOrThrow({ where: { exchange_ticker: { exchange: 'NGX', ticker } } });
+        const batch = { symbol: ticker, scope: 'group', items: [{ lineItem: 'Total Assets', value: '200',
+            unit: 'NGN', period: 'FY2017', periodEnd: '2017-12-31', statement: 'balance', checks: 'ok' }] };
+        const query = financialQuery.parse({ year: '2017', statement: 'balance' });
+        const { drafts: [{ legacyIngestionKey: _legacy, periodEvidence: _evidence, ...draft }] } =
+            normalizeFinancialBatch(tickerngFinancialResponse.parse(batch), { companyId: company.id, selection: query });
+        const archived = await prisma.financialMetric.create({ data: {
+            ...draft, companyId: company.id, dataProvider: 'INVESTO', ingestionKey: randomUUID(), value: '100', reportedValue: '100'
+        } });
+        const lookup = vi.fn(async () => batch);
+        const api = request(createApp({ enableAuth: false, companyProvider, financialsLookup: lookup }));
+        const path = '/api/v1/stocks/' + ticker + '/financials?year=2017&statement=balance';
+
+        const { body } = await api.get(path).expect(200);
+        expect(body.data.metrics).toEqual([expect.objectContaining({ value: '200', restatesId: null })]);
+        expect((await api.get(path).expect(200)).body.data.metrics).toEqual(body.data.metrics);
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(await prisma.financialMetric.findUnique({ where: { id: archived.id } })).toEqual(archived);
     });
 });

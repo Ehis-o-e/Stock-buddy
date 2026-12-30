@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { indexAliases } from '../../../src/modules/financials/financial-dictionary';
-import { matchesBatchTicker, processFinancialBatch } from '../../../src/modules/financials/financial-normalization';
-import { financialQuery, tickerngFinancialResponse } from '../../../src/modules/financials/financial.schema';
+import { readTickerngBatch, tickerngFinancialResponse } from '../../../src/integrations/tickerng/tickerng-financials.schema';
+import { indexAliases } from '../../../src/modules/financial-normalization/financial-dictionary';
+import { normalizeFinancialBatch } from '../../../src/modules/financial-normalization/normalize-financial-batch';
+import { financialQuery } from '../../../src/modules/financials/financial.schema';
 
 const query = financialQuery.parse({ year: '2025' });
 
@@ -10,7 +11,7 @@ function process(line: Record<string, unknown>) {
     const parsed = tickerngFinancialResponse.parse({
         symbol: 'MTNN', period: 'FY2025', periodType: 'FY', scope: 'group', ...line
     });
-    return processFinancialBatch('company-id', query, parsed);
+    return normalizeFinancialBatch(parsed, { companyId: 'company-id', selection: query });
 }
 
 describe('Financial normalization', () => {
@@ -30,7 +31,7 @@ describe('Financial normalization', () => {
         expect(metric).toMatchObject({
             metricCode: 'REVENUE', value: '3500000000', reportedValue: '3500',
             currency: 'NGN', unitKind: 'CURRENCY', reportedUnit: 'NGN million', periodType: 'FY', flowType: 'FLOW',
-            reportedLabel: '  TuRNoVeR  ', dictionaryVersion: 1
+            reportedLabel: '  TuRNoVeR  ', dictionaryVersion: 2
         });
     });
 
@@ -66,6 +67,29 @@ describe('Financial normalization', () => {
             value: '30', unit: 'NGN' }).drafts).toMatchObject([
             { metricCode: 'REVENUE', reportedLabel: 'Sales revenue', value: '30' }
         ]);
+    });
+
+    it('keeps historical mapping rules out of the existing importer', () => {
+        expect(process({ lineItem: 'unclassified', label: 'Acquisition of property and equipment',
+            statement: 'cashflow', unit: 'NGN', value: '12' })).toMatchObject({ drafts: [], unknownLabelRows: 1 });
+        expect(process({ lineItem: 'revenue', label: 'Gross earnings', statement: 'income', unit: 'NGN', value: '12' }))
+            .toMatchObject({ drafts: [], issues: [{ code: 'LABEL_CONTEXT_MISMATCH', withheld: true }] });
+    });
+
+    it.each([
+        'Ordinary shareholders\u2019 equity', 'Common shareholders\u2019 equity', 'Ordinary equity', 'Common equity',
+        'Equity attributable to ordinary shareholders', 'Equity attributable to common shareholders',
+        'Equity attributable to ordinary equity holders', 'Ordinary equity holders\u2019 equity'
+    ])('recognizes %s as ordinary equity on a balance sheet', (label) => {
+        expect(process({ lineItem: label, statement: 'balance', unit: 'NGN', value: '25' }).drafts).toMatchObject([
+            { metricCode: 'ORDINARY_EQUITY', reportedLabel: label, flowType: 'STOCK', value: '25' }
+        ]);
+    });
+
+    it.each([
+        ['Total equity', 'TOTAL_EQUITY'], ['Equity attributable to owners of the parent', 'EQUITY_ATTRIBUTABLE_TO_OWNERS']
+    ])('keeps %s under its reported definition', (label, metricCode) => {
+        expect(process({ lineItem: label, statement: 'balance', unit: 'NGN', value: '25' }).drafts).toMatchObject([{ metricCode }]);
     });
 
     it.each([
@@ -125,7 +149,7 @@ describe('Financial normalization', () => {
                 source: { sourceUrl: 'https://example.com/report.pdf', page: 3, rowText: 'Total assets' }
             }]
         });
-        const { drafts: [metric] } = processFinancialBatch('company-id', query, parsed);
+        const { drafts: [metric] } = normalizeFinancialBatch(parsed, { companyId: 'company-id', selection: query });
 
         expect(metric).toMatchObject({
             metricCode: 'TOTAL_ASSETS', value: '10000000', reportedValue: '10',
@@ -143,7 +167,7 @@ describe('Financial normalization', () => {
                     statement: 'income', scope: 'group', period: 'Dec-2025' }
             ]
         });
-        const { drafts: [restated, checked] } = processFinancialBatch('company-id', query, parsed);
+        const { drafts: [restated, checked] } = normalizeFinancialBatch(parsed, { companyId: 'company-id', selection: query });
         expect(restated).toMatchObject({ metricCode: 'OPERATING_CASH_FLOW', verificationStatus: 'UNVERIFIED',
             providerCheckStatus: 'UNVERIFIED', consistencyStatus: 'NOT_CHECKED',
             consistencyNote: 'TickerNG marked this figure as restated' });
@@ -160,7 +184,7 @@ describe('Financial normalization', () => {
             { lineItem: 'net_income', value: '3', unit: 'NGN', period: '2024' },
             { lineItem: 'operating_cash_flow', value: '6', unit: 'NGN', period: '2025', fiscalPeriodEnd: '2025-12-31' }
         ] });
-        const result = processFinancialBatch('company-id', query, parsed);
+        const result = normalizeFinancialBatch(parsed, { companyId: 'company-id', selection: query });
         expect(result.drafts.map(({ value }) => value)).toEqual(['20', '21', '6']);
         expect(result.drafts[2].periodEnd).toBeNull();
         expect(result).toMatchObject({ duplicateRows: 1, ignoredRows: 1, issues: [
@@ -177,13 +201,14 @@ describe('Financial normalization', () => {
             ...Array.from({ length: 11_057 }, () => unsupported),
             { lineItem: 'revenue', value: '15', unit: 'NGN', period: '2025' }
         ] });
-        const result = processFinancialBatch('company-id', query, parsed);
+        const result = normalizeFinancialBatch(parsed, { companyId: 'company-id', selection: query });
         expect(result.drafts).toMatchObject([{ value: '15' }]);
         expect(result.ignoredRows).toBe(11_057);
     });
 
     it('rejects mismatched row tickers even in an envelope for the requested ticker', () => {
-        const parsed = tickerngFinancialResponse.parse({ symbol: 'GTCO', items: [{ symbol: 'MTNN', lineItem: 'inventory' }] });
-        expect(matchesBatchTicker(parsed, 'GTCO')).toBe(false);
+        const payload = { symbol: 'GTCO', items: [{ symbol: 'MTNN', lineItem: 'inventory' }] };
+        expect(() => readTickerngBatch(payload, 'GTCO', 'group')).toThrow(
+            expect.objectContaining({ errorCode: 'FINANCIAL_PROVIDER_INVALID_RESPONSE' }));
     });
 });

@@ -1,27 +1,16 @@
 import { createHash } from 'node:crypto';
-import type { FinancialMetricCode } from '@prisma/client';
 import { isAppError, throwAppError } from '@app-core/errors';
 import { appLogger } from '@app-core/logger';
+import { readTickerngBatch, type FinancialProviderQuery } from '../../integrations/tickerng/tickerng-financials.schema';
 import { findByTicker } from '../companies/company.repository';
+import { statementType, type FinancialMetricDraft } from '../financial-normalization/financial-metric.schema';
+import { normalizeFinancialBatch, tickerngRestatementNote, type ProcessedFinancialBatch } from '../financial-normalization/normalize-financial-batch';
 import type { createSourceService } from '../sources/source.service';
-import { applyBundledAnnualIncomeReview, reviewedAnnualProfitLabel } from './annual-income-review';
-import { normalizeLineItem } from './financial-dictionary';
-import { listFiscalYearCoverage, listMetrics, readAnnualCandidates, saveMetrics,
-    type AnnualCandidate, type FinancialMetricRow, type FiscalYearCoverage } from './financial.repository';
-import { financialDate, initialFiscalWindow, type FiscalYearWindow } from './financial-period';
-import { matchesBatchTicker, processFinancialBatch,
-    safeFinancialSourceUrl, tickerngRestatementNote, type ProcessedFinancialBatch } from './financial-normalization';
-import { hasConsistentFinancialUnit } from './financial-units';
-import {
-    statementType,
-    tickerngFinancialResponse,
-    type FinancialProviderQuery,
-    type FinancialQuery,
-    type HistoricalConcept,
-    type HistoricalFact,
-    type HistoryOptions,
-    type HistoryRead
-} from './financial.schema';
+import { listFiscalYearCoverage, listMetrics, listProviderPeriodRows, saveMetrics,
+    type FinancialMetricRow, type FiscalYearCoverage } from './financial.repository';
+import { initialFiscalWindow, type FiscalYearWindow } from './financial-period';
+import { linkFinancialPeriods, loadFinancialPeriodReview, planFinancialPeriods, reviewedFinancialAliases } from './financial-period-review';
+import type { FinancialQuery } from './financial.schema';
 import { z } from 'zod';
 
 type SourceService = ReturnType<typeof createSourceService>;
@@ -41,22 +30,7 @@ const cursorPosition = z.object({
 type FinancialCursor = z.infer<typeof cursorPosition>;
 const partialHistoryRetryMs = 5 * 60_000;
 
-const incomeDefinitions = new Map<FinancialMetricCode, HistoricalConcept>([
-    ['REVENUE', 'REVENUE'], ['GROSS_PROFIT', 'GROSS_PROFIT'], ['EBITDA', 'EBITDA'],
-    ['BASIC_EPS', 'BASIC_EPS'], ['DILUTED_EPS', 'DILUTED_EPS'],
-    ['PROFIT_ATTRIBUTABLE_TO_ORDINARY', 'ORDINARY_NET_INCOME']
-]);
-const balanceDefinitions = new Map<FinancialMetricCode, HistoricalConcept>([
-    ['TOTAL_ASSETS', 'TOTAL_ASSETS'], ['ORDINARY_EQUITY', 'ORDINARY_EQUITY']
-]);
-const annualCodes: FinancialMetricCode[] = [...incomeDefinitions.keys(), ...balanceDefinitions.keys(),
-    'NET_INCOME', 'TOTAL_LIABILITIES', 'OPERATING_CASH_FLOW'];
-const totalIncomeLabels = new Set([
-    'total_profit_for_the_year', 'total_loss_for_the_year', 'total_profit_loss_for_the_year',
-    'total_profit_or_loss_for_the_year', 'net_income_including_non_controlling_interests'
-]);
-
-// Coordinate stored reads, provider retrieval, normalization, and idempotent persistence.
+/** Serve stored financials and coordinate TickerNG imports, evidence review, and idempotent writes. */
 export function createFinancialService({ sourceService, lookup }: FinancialServiceOptions) {
     const pending = new Map<string, Promise<FinancialImportSummary>>();
     const historyCheckedUntil = new Map<string, number>();
@@ -137,44 +111,45 @@ export function createFinancialService({ sourceService, lookup }: FinancialServi
         historyCheckedUntil.set(key, Date.now() + partialHistoryRetryMs);
     }
 
-    /** Return stored annual facts, applying reviewed filing evidence for consolidated requests when available. */
-    async function readHistory(company: Pick<StoredCompany, 'id' | 'ticker'>, options: HistoryOptions): Promise<HistoryRead> {
-        let history = await readAnnualCandidates(company.id, options, annualCodes);
-        if (options.basis === 'CONSOLIDATED' && !history.truncated) {
-            const firstYear = history.anchorStatus === 'CONFIRMED' && history.anchorYear !== null
-                ? history.anchorYear - options.years : undefined;
-            if (await applyBundledAnnualIncomeReview(company, history.rows, firstYear)) {
-                history = await readAnnualCandidates(company.id, options, annualCodes);
-            }
-        }
-        const { rows, ...coverage } = history;
-        return { ...coverage, facts: rows.map(formatHistoricalFact) };
-    }
-
-    /** Import a single provider batch. For the initial view retain only observations within the five-year window. */
+    /** Import a single provider batch, retaining the preceding fiscal year for opening balances. */
     async function importForCompany(company: StoredCompany, query: FinancialQuery, coverage?: FiscalYearCoverage) {
+        const review = await loadFinancialPeriodReview(company.ticker);
         const providerQuery: FinancialProviderQuery = {
             statement: query.statement,
             scope: query.scope,
-            period: query.period ?? (query.year === undefined ? undefined : String(query.year)),
+            period: query.period ?? (review || query.year === undefined ? undefined : String(query.year)),
             includeUnverified: true
         };
         const startedAt = performance.now();
         const payload = await lookup(company.ticker, providerQuery);
         const fetchedAt = performance.now();
-        const parsed = tickerngFinancialResponse.safeParse(payload);
-        if (!parsed.success || !matchesBatchTicker(parsed.data, company.ticker) ||
-            (parsed.data.scope && parsed.data.scope !== query.scope)) {
-            return throwAppError('TickerNG returned invalid financial data', 'FINANCIAL_PROVIDER_INVALID_RESPONSE');
+        const batch = readTickerngBatch(payload, company.ticker, query.scope);
+        const processed = normalizeFinancialBatch(batch, {
+            companyId: company.id,
+            selection: review ? { ...query, year: undefined } : query,
+            reviewPeriods: !!review,
+            reviewedAlias: review ? reviewedFinancialAliases(review) : undefined
+        });
+        const plan = review ? await planFinancialPeriods(review, processed.drafts) : null;
+        const resolved = new Map(plan?.resolved.map((entry) => [entry.original.ingestionKey, entry]));
+        const effective = (draft: FinancialMetricDraft) => resolved.get(draft.ingestionKey)?.draft ??
+            (review ? { ...draft, periodType: 'UNKNOWN' as const } : draft);
+        if (review && query.year !== undefined) {
+            processed.drafts = processed.drafts.filter((draft) => effective(draft).fiscalYear === query.year);
         }
-
-        const processed = processFinancialBatch(company.id, query, parsed.data);
         if (coverage) {
-            const window = initialFiscalWindow([...coverage, ...processed.drafts]);
-            const recent = window ? processed.drafts.filter(({ fiscalYear }) => inFiscalWindow(fiscalYear, window)) : [];
+            const window = initialFiscalWindow([...coverage, ...processed.drafts.map(effective)]);
+            const importWindow = window && { ...window, firstYear: Math.max(1, window.firstYear - 1) };
+            const recent = importWindow ? processed.drafts.filter((draft) => inFiscalWindow(effective(draft).fiscalYear, importWindow) ||
+                (!!review && effective(draft).fiscalYear === null)) : review ? processed.drafts : [];
             processed.ignoredRows += processed.drafts.length - recent.length;
             processed.drafts = recent;
         }
+        const selected = processed.drafts.flatMap((draft) => {
+            const item = resolved.get(draft.ingestionKey);
+            return item ? [item] : [];
+        });
+        if (review) summarizePeriodReview(processed, resolved);
         const summary = summarizeImport(processed);
         if (!processed.drafts.length) {
             if (summary.withheldRows) {
@@ -191,17 +166,63 @@ export function createFinancialService({ sourceService, lookup }: FinancialServi
             sourceDocumentId: draft.providerSourceUrl ? references.get(draft.providerSourceUrl) ?? null : null
         }));
         const linkedAt = performance.now();
-        await saveMetrics(company.id, linked);
+        if (review) await saveReviewedPeriods(company.id, review, linked, selected);
+        else await saveMetrics(company.id, linked);
         appLogger.info({
-            ticker: company.ticker, providerRows: parsed.data.rows.length, acceptedRows: summary.acceptedRows,
+            ticker: company.ticker, provider: 'TICKERNG', providerRows: batch.rows.length,
+            acceptedRows: summary.acceptedRows,
             withheldRows: summary.withheldRows, unknownLabelRows: summary.unknownLabelRows, fetchMs: Math.round(fetchedAt - startedAt),
             processingMs: Math.round(processedAt - fetchedAt), sourceLinkMs: Math.round(linkedAt - processedAt),
             saveMs: Math.round(performance.now() - linkedAt)
         }, 'FINANCIAL_IMPORT');
-        return summary;
+        return plan ? { ...summary, periodReview: { resolvedRows: selected.length,
+            unresolvedRows: linked.length - selected.length, unreadableFilings: plan.unreadableFilings } } : summary;
     }
 
-    return { get, refresh, readHistory };
+    return { get, refresh };
+}
+
+/** Resolve stored provider observations through the live import planner. Dry runs perform no database writes. */
+export async function backfillFinancialPeriods(ticker: string, { apply = false, year }: { apply?: boolean; year?: number } = {}) {
+    const company = await requireStoredCompany(ticker);
+    const review = await loadFinancialPeriodReview(ticker);
+    if (!review) throw new Error(`No approved fiscal-period review is configured for ${ticker}`);
+    const originals = await listProviderPeriodRows(company.id, year);
+    const plan = await planFinancialPeriods(review, originals);
+    if (apply && originals.length) await saveReviewedPeriods(company.id, review, originals, plan.resolved);
+    const periods: Record<string, number> = {};
+    const metrics: Record<string, { resolved: number; unresolved: number }> = {};
+    for (const { draft } of plan.resolved) {
+        const label = `${draft.fiscalYear}:${draft.periodType}`;
+        periods[label] = (periods[label] ?? 0) + 1;
+        (metrics[draft.metricCode] ??= { resolved: 0, unresolved: 0 }).resolved++;
+    }
+    for (const draft of plan.unresolved) (metrics[draft.metricCode] ??= { resolved: 0, unresolved: 0 }).unresolved++;
+    return { ticker, mode: apply ? 'APPLY' : 'DRY_RUN', originalRows: originals.length,
+        resolvedRows: plan.resolved.length, PERIOD_UNCONFIRMED: plan.unresolved.length,
+        unreadableFilings: plan.unreadableFilings, periods, metrics };
+}
+
+/** Keep raw observations and their resolved counterparts in the same metric write. */
+async function saveReviewedPeriods(companyId: string, review: NonNullable<Awaited<ReturnType<typeof loadFinancialPeriodReview>>>,
+    originals: FinancialMetricDraft[], selected: Awaited<ReturnType<typeof planFinancialPeriods>>['resolved']) {
+    const resolved = await linkFinancialPeriods(companyId, review, selected);
+    const selectedKeys = new Set(selected.map(({ original }) => original.ingestionKey));
+    const raw = originals.map((original): FinancialMetricDraft => ({ ...original,
+        periodReviewStatus: selectedKeys.has(original.ingestionKey) ? 'RESOLVED_ORIGINAL'
+            : original.periodReviewStatus ?? 'UNCONFIRMED' }));
+    await saveMetrics(companyId, [...raw, ...resolved]);
+}
+
+/** Replace missing-date diagnostics with the review outcome for retained provider rows. */
+function summarizePeriodReview(processed: ProcessedFinancialBatch, resolved: ReadonlyMap<string, unknown>) {
+    processed.issues = processed.issues.filter(({ code }) => code !== 'PERIOD_DATES_MISSING');
+    for (const draft of processed.drafts) {
+        if (!resolved.has(draft.ingestionKey)) processed.issues.push({
+            rowIndex: processed.rowPositions.get(draft.ingestionKey)!, metricCode: draft.metricCode,
+            code: 'PERIOD_UNCONFIRMED', withheld: false
+        });
+    }
 }
 
 type FinancialImportSummary = ReturnType<typeof summarizeImport>;
@@ -216,12 +237,13 @@ function inFiscalWindow(year: number | null, window: FiscalYearWindow): year is 
     return year !== null && year >= window.firstYear && year <= window.lastYear;
 }
 
-/** Treat each requested statement as covered only when a year has an annual or unclassified observation for it. */
+/** A cache hit requires the core dated inputs for every requested statement and comparison year. */
 function hasFullHistory(query: FinancialQuery, window: FiscalYearWindow, coverage: FiscalYearCoverage) {
     const statements = query.statement === 'all' ? statementType.options.length : 1;
-    const expected = (window.lastYear - window.firstYear + 1) * statements;
-    const covered = new Set(coverage.filter(({ fiscalYear, periodType }) =>
-        inFiscalWindow(fiscalYear, window) && (periodType === 'FY' || periodType === 'UNKNOWN'))
+    const comparison = { ...window, firstYear: Math.max(1, window.firstYear - 1) };
+    const expected = (comparison.lastYear - comparison.firstYear + 1) * statements;
+    const covered = new Set(coverage.filter(({ fiscalYear, hasAnnualInputs }) =>
+        inFiscalWindow(fiscalYear, comparison) && hasAnnualInputs)
         .map(({ fiscalYear, statementType }) => `${fiscalYear}:${statementType}`));
     return covered.size === expected;
 }
@@ -238,8 +260,12 @@ async function initialHistoryPage(companyId: string, query: FinancialQuery, posi
     for (let year = window.lastYear; year >= window.firstYear; year--) {
         (available.has(year) ? availableYears : missingYears).push(year);
     }
+    const statementCount = query.statement === 'all' ? statementType.options.length : 1;
+    const annualYears = availableYears.filter((year) => new Set(coverage.filter((row) =>
+        row.fiscalYear === year && row.hasDatedAnnual).map((row) => row.statementType)).size === statementCount);
     return { ...formatPage(rows, hasMore, queryKey, offset, query.limit, window.lastYear),
-        history: { ...window, availableYears, missingYears } };
+        history: { ...window, availableYears, missingYears, annualYears,
+            missingAnnualYears: availableYears.filter((year) => !annualYears.includes(year)).concat(missingYears).sort((a, b) => b - a) } };
 }
 
 /** Report batch-wide counts and a bounded sample of provider labels or unmapped date fields. */
@@ -268,56 +294,7 @@ function summarizeImport({ drafts, issues, ignoredRows, unknownLabelRows, duplic
     };
 }
 
-/** Project exact amounts and safe source metadata without exposing provider row text. */
-function formatHistoricalFact(row: AnnualCandidate): HistoricalFact {
-    const document = row.sourceDocument?.companyId === row.companyId ? row.sourceDocument : null;
-    const originalUrl = safeFinancialSourceUrl(document?.sourceUrl ?? null);
-    const providerUrl = safeFinancialSourceUrl(row.providerSourceUrl);
-    const providerSupplied = row.extractionOrigin === 'PROVIDER_SUPPLIED';
-    const reviewedAnnualIncome = document !== null && row.metricCode === 'NET_INCOME' && row.periodType === 'FY' &&
-        row.statementBasis === 'CONSOLIDATED' && row.verificationStatus === 'VERIFIED' &&
-        row.extractionOrigin === 'INDEPENDENT_PDF_EXTRACTION' && row.sourceRow === reviewedAnnualProfitLabel;
-    return {
-        id: row.id, companyId: row.companyId, metricCode: row.metricCode,
-        definition: reviewedAnnualIncome ? 'TOTAL_NET_INCOME' : historicalDefinition(row),
-        value: row.value.toFixed(), reportedValue: row.reportedValue.toFixed(), reportedUnit: row.reportedUnit,
-        currency: row.currency,
-        unit: hasConsistentFinancialUnit(row.reportedUnit, row.currency, row.reportedValue, row.value, row.unitKind)
-            ? row.unitKind : null,
-        fiscalYear: row.fiscalYear!, periodLabel: row.periodLabel,
-        periodStart: financialDate(row.periodStart), periodEnd: financialDate(row.periodEnd),
-        statementType: row.statementType, statementBasis: row.statementBasis, periodBasis: row.periodBasis,
-        flowType: row.flowType, scopeEvidence: reviewedAnnualIncome ? 'SOURCE_CONFIRMED' : 'STORED_TAG',
-        shareBasis: null, verificationStatus: row.verificationStatus,
-        ...(reviewedAnnualIncome && row.consistencyNote && { verificationNote: row.consistencyNote }),
-        extractionOrigin: row.extractionOrigin, providerCheckStatus: row.providerCheckStatus,
-        consistencyStatus: row.consistencyStatus, restatesId: row.restatesId, confirmedSupersedesId: null,
-        source: {
-            documentId: document?.id ?? null, checksum: document?.checksum ?? null, revision: document?.revision ?? null,
-            originalUrl, providerUrl, provider: providerSupplied ? 'TICKERNG' : null,
-            page: row.sourcePageNumber && row.sourcePageNumber > 0 ? {
-                number: row.sourcePageNumber, kind: providerSupplied ? 'PROVIDER_UNSPECIFIED' : 'PDF_POSITION'
-            } : null,
-            linkage: document && originalUrl && originalUrl === providerUrl ? 'STORED_URL_MATCH'
-                : document ? 'STORED_DOCUMENT_REFERENCE' : providerUrl ? 'PROVIDER_CITATION_ONLY' : 'NONE'
-        }
-    };
-}
-
-/** Supply the formula's accounting definition only when the stored observation establishes it. */
-function historicalDefinition(row: AnnualCandidate): HistoricalFact['definition'] {
-    if (row.statementType === 'BALANCE' && row.flowType === 'STOCK') {
-        return balanceDefinitions.get(row.metricCode) ?? null;
-    }
-    if (row.statementType !== 'INCOME' || row.flowType !== 'FLOW') return null;
-    if (row.metricCode === 'NET_INCOME') {
-        const explicitTotal = [row.sourceRow, row.reportedLabel].some((label) =>
-            label && totalIncomeLabels.has(normalizeLineItem(label)));
-        return explicitTotal ? 'TOTAL_NET_INCOME' : null;
-    }
-    return incomeDefinitions.get(row.metricCode) ?? null;
-}
-
+/** Require a catalogue identity before reading or importing financial statements. */
 async function requireStoredCompany(ticker: string): Promise<StoredCompany> {
     return await findByTicker(ticker) ?? throwAppError('Company not found', 'NOT_FOUND');
 }
@@ -357,10 +334,11 @@ function formatPage(rows: FinancialMetricRow[], hasMore: boolean, queryKey: stri
             unitKind: row.unitKind,
             reportedUnit: row.reportedUnit,
             fiscalYear: row.fiscalYear,
-            periodType: row.periodType,
+            periodType: row.periodReviewStatus ? 'UNKNOWN' : row.periodType,
             periodLabel: row.periodLabel,
-            periodStart: row.periodStart,
-            periodEnd: row.periodEnd,
+            periodStart: row.periodReviewStatus ? null : row.periodStart,
+            periodEnd: row.periodReviewStatus ? null : row.periodEnd,
+            ...(row.periodReviewStatus === 'UNCONFIRMED' && { periodStatus: 'PERIOD_UNCONFIRMED' }),
             statementType: row.statementType,
             statementBasis: row.statementBasis,
             periodBasis: row.periodBasis,
@@ -368,6 +346,7 @@ function formatPage(rows: FinancialMetricRow[], hasMore: boolean, queryKey: stri
             cumulative: row.cumulative,
             verificationStatus: row.verificationStatus,
             extractionOrigin: row.extractionOrigin,
+            ...(row.extractionOrigin === 'PROVIDER_SUPPLIED' && { dataProvider: row.dataProvider ?? 'TICKERNG' }),
             providerCheckStatus: row.providerCheckStatus,
             consistencyStatus: row.consistencyStatus,
             ...(row.consistencyNote === tickerngRestatementNote && { providerRestated: true }),
@@ -379,6 +358,8 @@ function formatPage(rows: FinancialMetricRow[], hasMore: boolean, queryKey: stri
                 pageNumber: row.sourcePageNumber
             } : null,
             providerSourceUrl: row.providerSourceUrl,
+            ...(row.providerSourceUrl && !row.periodEvidence && row.sourcePageNumber !== null &&
+                { providerPageNumber: row.sourcePageNumber }),
             restatesId: row.restatesId,
             reportedAt: row.reportedAt
         })),

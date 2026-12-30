@@ -19,9 +19,10 @@ async function start() {
     } catch {
         appLogger.error('Database unavailable at startup', 'DATABASE');
     }
-    const server = app.listen(port, '0.0.0.0', () => appLogger.info({ port }, 'SERVER'));
-    server.once('error', () => {
-        appLogger.error('HTTP server failed', 'SERVER');
+    const server = app.listen(port, '0.0.0.0');
+    server.once('listening', () => appLogger.info({ port }, 'SERVER'));
+    server.once('error', (error: NodeJS.ErrnoException) => {
+        appLogger.error({ value: 'HTTP server failed', port, code: error.code ?? error.name }, 'SERVER');
         void disconnectDatabase().finally(() => process.exit(1));
     });
 

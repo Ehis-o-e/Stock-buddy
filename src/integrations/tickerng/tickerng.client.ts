@@ -1,7 +1,8 @@
 import { throwAppError } from '@app-core/errors';
 import { normalizeName, normalizeTicker } from '../../modules/companies/company-matching';
 import type { CompanyProvider, ProviderLookup } from '../../modules/companies/company.types';
-import type { FinancialProviderQuery } from '../../modules/financials/financial.schema';
+import { readBoundedBytes, readBoundedJson } from '../../shared/utils/bounded-json';
+import { readTickerngFinancialHistory, type FinancialProviderQuery } from './tickerng-financials.schema';
 import { tickerngFixtures } from './tickerng.fixtures';
 import { tickerngFixtureResponse } from './tickerng.schema';
 import { createLiveTickerngProvider, createTickerngTransport } from './tickerng.live';
@@ -99,17 +100,40 @@ export function createTickerngFinancialsLookup(
     allowStorage = process.env.TICKERNG_ALLOW_FINANCIAL_DATA_STORAGE === 'true',
     fetchApi: typeof fetch = fetch
 ): (ticker: string, query: FinancialProviderQuery) => Promise<unknown> {
-    if (!key || !allowStorage) {
-        return async () => throwAppError('TickerNG financial data is unavailable', 'FINANCIAL_PROVIDER_UNAVAILABLE');
-    }
-    const { request, readBody } = createTickerngTransport(key, fetchApi, 'FINANCIAL');
-    return async (ticker, query) => {
+    const fetchFinancials = createFinancialsRequest(allowStorage ? key : undefined, fetchApi);
+    return (ticker, query) => fetchFinancials(ticker, query, (body) => readBoundedJson(body, financialResponseByteLimit));
+}
+
+/** Read one complete historical response for inspection or separately authorized raw retention. */
+export function createTickerngFinancialHistoryLookup(key = process.env.TICKERNG_API_KEY?.trim(), fetchApi: typeof fetch = fetch) {
+    const fetchFinancials = createFinancialsRequest(key, fetchApi);
+    return async (ticker: string, scope: FinancialProviderQuery['scope']) => {
+        const bytes = await fetchFinancials(ticker, { statement: 'all', scope, includeUnverified: true }, async (response) => {
+            // The financials endpoint has no documented paging contract. Reject partial or linked responses.
+            if (response.status !== 200 || response.headers.has('content-range') || response.headers.has('link')) {
+                await response.body?.cancel();
+                throw new Error('TickerNG did not return a complete historical response');
+            }
+            return readBoundedBytes(response, financialResponseByteLimit);
+        });
+        return { ...readTickerngFinancialHistory(bytes, ticker, scope), bytes };
+    };
+}
+
+/** Share the financials URL, query parameters, and deadline across provider readers. */
+function createFinancialsRequest(key: string | undefined, fetchApi: typeof fetch) {
+    const transport = key ? createTickerngTransport(key, fetchApi, 'FINANCIAL') : null;
+    return async <T>(ticker: string, query: FinancialProviderQuery, read: (body: Response) => Promise<T>) => {
+        if (!transport) {
+            return throwAppError('TickerNG financial data is unavailable', 'FINANCIAL_PROVIDER_UNAVAILABLE');
+        }
         const url = new URL('https://www.tickerng.com/api/v1/companies/' + encodeURIComponent(ticker) + '/financials');
         url.searchParams.set('statement', query.statement);
         url.searchParams.set('scope', query.scope);
         url.searchParams.set('includeUnverified', String(query.includeUnverified));
         if (query.period) url.searchParams.set('period', query.period);
         const signal = AbortSignal.timeout(15_000);
-        return readBody(await request(url, signal), signal, financialResponseByteLimit);
+        const { request, readBody } = transport;
+        return readBody(await request(url, signal), signal, read);
     };
 }

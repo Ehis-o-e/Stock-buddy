@@ -10,17 +10,20 @@ const publicFields = {
     checksum: true, ingestionStatus: true, discoveredAt: true, retrievedAt: true
 } satisfies Prisma.SourceDocumentSelect;
 
-// Read a deterministic metadata page without selecting passage text.
+// Keep archived provider records addressable by ID without using them to satisfy active discovery.
+const activeDocumentProviders = { provider: { not: 'INVESTO' } } satisfies Prisma.SourceDocumentWhereInput;
+
+/** Read a deterministic active metadata page without selecting passage text. */
 export const listDocuments = (companyId: string, { limit, offset }: DocumentQuery) =>
     repositoryClient.sourceDocument.findMany({
-        where: { companyId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        where: { companyId, ...activeDocumentProviders }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         skip: offset, take: limit + 1, select: publicFields
     });
 
 /** Find all metadata versions matching the citations in one financial batch. */
 export function findDocumentsByUrl(companyId: string, urls: string[]) {
     return repositoryClient.sourceDocument.findMany({
-        where: { companyId, sourceUrl: { in: urls } }, select: { id: true, sourceUrl: true }
+        where: { companyId, ...activeDocumentProviders, sourceUrl: { in: urls } }, select: { id: true, sourceUrl: true }
     });
 }
 
@@ -85,6 +88,18 @@ export function saveDocuments(companyId: string, provider: string, records: Sour
     }).sort((a, b) => a.data.versionKey.localeCompare(b.data.versionKey));
 
     return runRepositoryTransaction(async (client) => {
+        // Metadata-only discoveries can write the whole index in one round trip. Checksummed records bind versions below.
+        if (drafts.length && drafts.every(({ checksum }) => !checksum)) {
+            await client.sourceDocument.createMany({ data: drafts.map(({ data }) => data), skipDuplicates: true });
+            const keys = drafts.map(({ data }) => data.versionKey);
+            const stored = await client.sourceDocument.findMany({ where: { versionKey: { in: keys } } });
+            const byKey = new Map(stored.map((document) => [document.versionKey, document]));
+            return keys.map((versionKey) => {
+                const document = byKey.get(versionKey);
+                if (!document) throw new Error('Stored filing version is missing');
+                return document;
+            });
+        }
         const documents = [];
         for (const { checksum, data } of drafts) {
             const document = await client.sourceDocument.upsert({

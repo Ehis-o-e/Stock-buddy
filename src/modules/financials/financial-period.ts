@@ -1,8 +1,11 @@
-import type { FinancialPeriodType } from './financial.schema';
+import type { FinancialPeriodType } from '../financial-normalization/financial-metric.schema';
 
 export const initialFiscalYearCount = 5;
 
 export type FiscalYearWindow = { firstYear: number; lastYear: number };
+
+/** One filing-confirmed fiscal year with inclusive ISO dates and calendar-month quarter boundaries. */
+export type FiscalCalendar = { fiscalYear: number; start: string; end: string };
 
 /** Anchor the default window to the latest annual observation. Use the latest reported year if annual labels are absent. */
 export function initialFiscalWindow(rows: readonly { fiscalYear: number | null; periodType: FinancialPeriodType }[],

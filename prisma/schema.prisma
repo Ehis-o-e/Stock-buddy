@@ -55,18 +55,41 @@ model Company {
   listingStatus    CompanyListingStatus @default(UNKNOWN)
   source           String?
   sourceUrl        String?
+  /// Date of the provider's most recent quote at discovery.
+  lastQuoteDate    DateTime?            @db.Date
   lastSyncedAt     DateTime
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
   aliases          CompanyAlias[]
   sourceDocuments   SourceDocument[]
   financialMetrics  FinancialMetric[]
+  tickerngFinancialCaptures TickerngFinancialCapture[]
   analysisSnapshots AnalysisSnapshot[]
 
   @@unique([exchange, ticker])
   @@index([sectorId])
   @@index([normalizedName])
   @@index([normalizedName(ops: raw("gin_trgm_ops"))], type: Gin, map: "Company_normalizedName_trgm")
+}
+
+/// One complete, decoded TickerNG response. Row evidence is addressed by its position in the payload.
+model TickerngFinancialCapture {
+  id               String   @id @default(uuid()) @db.Uuid
+  companyId        String   @db.Uuid
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  /// Requested TickerNG scope. Each row's original scope remains in the payload.
+  scope            String
+  contentHash      String   @db.Char(64)
+  payload          Bytes
+  rowCount         Int
+  dataVersion      String?
+  /// Provider snapshot label, preserved without date interpretation.
+  asOf             String?
+  firstRetrievedAt DateTime
+  lastRetrievedAt  DateTime
+
+  @@unique([companyId, scope, contentHash])
+  @@index([companyId, scope, lastRetrievedAt])
 }
 
 /// A completed evaluation with the operands and provenance frozen at calculation time.
@@ -283,6 +306,11 @@ enum FinancialConsistencyStatus {
   DISCREPANCY
 }
 
+enum FinancialPeriodReviewStatus {
+  UNCONFIRMED
+  RESOLVED_ORIGINAL
+}
+
 model SourceDocument {
   id               String                @id @default(uuid()) @db.Uuid
   companyId        String                @db.Uuid
@@ -345,6 +373,10 @@ model FinancialMetric {
   periodLabel         String
   periodStart         DateTime?
   periodEnd           DateTime?
+  /// Provider observations retained for review are excluded from annual analysis.
+  periodReviewStatus  FinancialPeriodReviewStatus?
+  /// The cited cell or label, fiscal calendar proof, and original ingestion key for a resolved period.
+  periodEvidence      Json?
   statementType       FinancialStatementType
   statementBasis      FinancialStatementBasis
   periodBasis         FinancialPeriodBasis
@@ -352,6 +384,8 @@ model FinancialMetric {
   cumulative          Boolean?
   verificationStatus  FinancialVerificationStatus  @default(UNVERIFIED)
   extractionOrigin    FinancialExtractionOrigin
+  /// External extractor identity. Legacy provider-supplied metrics predate this field and originate from TickerNG.
+  dataProvider        String?
   providerCheckStatus FinancialProviderCheckStatus @default(UNVERIFIED)
   consistencyStatus   FinancialConsistencyStatus   @default(NOT_CHECKED)
   consistencyNote     String?

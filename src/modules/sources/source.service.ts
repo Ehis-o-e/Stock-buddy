@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAppError, throwAppError } from '@app-core/errors';
 import { z } from 'zod';
+import { withStoredProviderAttribution } from '../../shared/utils/response.utils';
 import { findByTicker } from '../companies/company.repository';
 import { findChecksummedVersion, findDocumentsByUrl, getDocument, getVersion, listDocuments, listPassages,
     saveDocuments, savePassages } from './source.repository';
@@ -12,7 +13,7 @@ const noFilingTtl = 5 * 60_000;
 type StoredCompany = NonNullable<Awaited<ReturnType<typeof findByTicker>>>;
 type CompanyReference = Pick<StoredCompany, 'id' | 'ticker'>;
 
-// Use PostgreSQL for known filings and share concurrent discovery requests for one issuer.
+/** Serve stored filing versions first and coalesce discovery for one issuer using the selected provider. */
 export function createSourceService(lookup: (ticker: string) => Promise<unknown>) {
     const pending = new Map<string, Promise<void>>();
     const emptyUntil = new Map<string, number>();
@@ -36,7 +37,8 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
 
     // Read a single version without internal evidence.
     async function get(id: string) {
-        return await requireStored(() => getDocument(id), 'Document not found');
+        const document = await requireStored(() => getDocument(id), 'Document not found');
+        return withStoredProviderAttribution(document, document.provider);
     }
 
     // Refresh is reserved for trusted operators, including when the provider confirmed an empty index.
@@ -44,7 +46,7 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
         await discover(await requireStored(() => findByTicker(ticker), 'Company not found'));
     }
 
-    /** Resolve exact citation URLs to versions. A missing or ambiguous URL remains a provider citation. */
+    /** Resolve exact citation URLs to an unambiguous version, looking up filings once on a local miss. */
     async function resolveReferences(company: CompanyReference, urls: string[]) {
         const references = new Map<string, string | null>();
         if (!urls.length) return references;
@@ -69,27 +71,7 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
         const active = pending.get(company.id);
         if (active) return active;
         const work = (async () => {
-            const result = tickerngFilings.safeParse(await lookup(company.ticker));
-            if (!result.success || result.data.symbol !== company.ticker) {
-                return throwAppError('TickerNG returned invalid filing metadata', 'SOURCE_PROVIDER_INVALID_RESPONSE');
-            }
-            // Convert TickerNG filings to the document records we store.
-            const records = result.data.filings.map((filing) => {
-                const url = new URL(filing.sourceUrl);
-                const publisher = url.origin === ngxOrigin ? 'Nigerian Exchange (NGX)' : url.hostname;
-                const reportingPeriod = filing.fiscalYear == null ? null : String(filing.fiscalYear);
-
-                return {
-                    externalId: filing.id,
-                    title: filing.title,
-                    documentType: filing.kind,
-                    sourceUrl: filing.sourceUrl,
-                    publisher,
-                    publishedAt: filing.filedAt,
-                    reportingPeriod,
-                    checksum: filing.sha256
-                };
-            });
+            const records = readTickerngFilings(await lookup(company.ticker), company.ticker);
             if (records.length) {
                 await saveDocuments(company.id, 'TICKERNG', records);
                 emptyUntil.delete(company.id);
@@ -104,6 +86,22 @@ export function createSourceService(lookup: (ticker: string) => Promise<unknown>
     }
 
     return { list, get, refresh, resolveReferences };
+}
+
+/** Convert a TickerNG batch to stored metadata after verifying its issuer and record count. */
+function readTickerngFilings(payload: unknown, ticker: string) {
+    const result = tickerngFilings.safeParse(payload);
+    if (!result.success || result.data.symbol !== ticker) {
+        return throwAppError('TickerNG returned invalid filing metadata', 'SOURCE_PROVIDER_INVALID_RESPONSE');
+    }
+    return result.data.filings.map((filing) => {
+        const url = new URL(filing.sourceUrl);
+        return {
+            externalId: filing.id, title: filing.title, documentType: filing.kind, sourceUrl: filing.sourceUrl,
+            publisher: url.origin === ngxOrigin ? 'Nigerian Exchange (NGX)' : url.hostname, publishedAt: filing.filedAt,
+            reportingPeriod: filing.fiscalYear == null ? null : String(filing.fiscalYear), checksum: filing.sha256
+        };
+    });
 }
 
 // Register metadata that an operator has permission to retain and display.

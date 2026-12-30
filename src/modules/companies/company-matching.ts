@@ -48,7 +48,7 @@ export function isTicker(value: string): boolean {
 export function resolveTicker(candidates: CompanyCandidate[], ticker: string) {
     const matches = candidates.filter((company) => company.ticker === ticker);
     if (candidates.length && !matches.length) {
-        return throwAppError('TickerNG lookup returned a different ticker', 'COMPANY_PROVIDER_INVALID_RESPONSE');
+        return throwAppError('Company provider returned a different ticker', 'COMPANY_PROVIDER_INVALID_RESPONSE');
     }
     return matches;
 }

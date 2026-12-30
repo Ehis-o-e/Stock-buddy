@@ -6,13 +6,12 @@ import { tickerSchema } from '../companies/company.schema';
 import { sourceRecord } from '../sources/source.schema';
 import { registerDocument } from '../sources/source.service';
 import { z } from 'zod';
-import { hasConsistentFinancialUnit } from './financial-units';
+import { hasConsistentFinancialUnit } from '../financial-normalization/financial-units';
 import { financialDate, isFullFiscalYear } from './financial-period';
-import { listProviderNetIncomeForReview, saveMetrics, type AnnualCandidate } from './financial.repository';
-import type { FinancialMetricDraft } from './financial.schema';
-import gtcoReview from './reviews/gtco-annual-income-2025.json';
+import { listProviderNetIncomeForReview, saveMetrics } from './financial.repository';
+import type { FinancialMetricDraft } from '../financial-normalization/financial-metric.schema';
 
-export const reviewedAnnualProfitLabel = 'Profit for the year';
+const reviewedAnnualProfitLabel = 'Profit for the year';
 
 const pagePosition = z.number().int().min(1).max(500);
 
@@ -44,11 +43,6 @@ type AnnualColumn = z.infer<typeof annualGroupColumn>;
 type ReviewCompany = { id: string; ticker: string };
 type ReviewedObservation = { column: AnnualColumn; value: string };
 
-const bundledReviews = new Map([gtcoReview].map((input) => {
-    const review = annualIncomeReview.parse(input);
-    return [review.ticker, review] as const;
-}));
-
 /** Save independently reviewed total group profit for a full year, preserving each original provider figure. */
 export async function registerReviewedAnnualIncome(input: unknown, authorized: boolean) {
     if (authorized !== true) return throwAppError('Annual filing review is restricted', 'FORBIDDEN');
@@ -71,24 +65,6 @@ export async function registerReviewedAnnualIncome(input: unknown, authorized: b
     return saveReviewedColumns(company, review.data, observations);
 }
 
-/** Apply filed evidence during a consolidated read when the matching provider figures are already stored. */
-export async function applyBundledAnnualIncomeReview(company: ReviewCompany, annualRows: AnnualCandidate[], firstYear?: number) {
-    const review = bundledReviews.get(company.ticker);
-    if (!review) return false;
-
-    const missing = review.columns.filter((column) => (firstYear === undefined || column.fiscalYear >= firstYear) &&
-        !annualRows.some((row) => row.sourceDocumentId && row.sourceDocument?.sourceUrl === review.source.sourceUrl &&
-            row.sourceDocument.title === review.source.title && row.sourceDocument.reportingPeriod === review.source.reportingPeriod &&
-            (!review.source.checksum || row.sourceDocument.checksum === review.source.checksum) &&
-            row.ingestionKey === reviewedIncomeKey(company.id, row.sourceDocumentId, column, reviewedValue(column))));
-    if (!missing.length) return false;
-
-    const observations = await matchReviewedColumns(company.id, missing);
-    if (!observations.length) return false;
-    await saveReviewedColumns(company, review, observations);
-    return true;
-}
-
 /** Match both the amount and the reported period before enriching any provider row. */
 async function matchReviewedColumns(companyId: string, columns: AnnualColumn[]): Promise<ReviewedObservation[]> {
     const stored = await listProviderNetIncomeForReview(companyId, columns.map(({ fiscalYear }) => fiscalYear));
@@ -105,7 +81,7 @@ async function matchReviewedColumns(companyId: string, columns: AnnualColumn[]):
     });
 }
 
-/** Record the approved filing and its matched figures without altering provider or snapshot records. */
+/** Record the approved filing and its matched figures alongside the original provider figures. */
 async function saveReviewedColumns(company: ReviewCompany, review: AnnualReview, observations: ReviewedObservation[]) {
     const { source } = review;
     const document = await registerDocument(company.ticker, { ...source, publishedAt: source.publishedAt?.toISOString() }, true);

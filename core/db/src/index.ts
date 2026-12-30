@@ -17,10 +17,11 @@ const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
 const pool = createDatabasePool();
 const adapter = new PrismaPg(pool);
 
-export const createPrismaClient = (): PrismaClient =>
+/** Create a database client with the caller's query and error logging policy. */
+export const createPrismaClient = (log = getDatabaseLogLevels()): PrismaClient =>
     new PrismaClient({
         adapter,
-        log: getDatabaseLogLevels()
+        log
     });
 
 export const prisma: PrismaClient = globalForPrisma.prisma ?? createPrismaClient();
